@@ -462,6 +462,11 @@ void IRFitEditor::saveAsDialog()
     const auto defName = proc.current.valid() && ! proc.current.factory ? proc.current.name : proc.modelActive() ? proc.currentModel().name : juce::String ("My Reverb");
     dialog->addTextEditor ("name", defName, "Name");
     dialog->addComboBox ("folder", folders, "Folder");
+    if (proc.modelActive() && proc.currentModel().ir && proc.currentModel().ir->valid())
+    {   // (1.0.1) the IR audio is saved with a converted model unless this is on (a smaller file, safe to share; the IR part of the hybrid is not kept)
+        modelOnlyBtn.setToggleState (false, juce::dontSendNotification); modelOnlyBtn.setSize (360, 24);
+        dialog->addCustomComponent (&modelOnlyBtn);
+    }
     if (auto* cb = dialog->getComboBoxComponent ("folder"))
     {
         int sel = folders.indexOf (proc.current.factory ? juce::String() : proc.current.folder);
@@ -477,7 +482,7 @@ void IRFitEditor::saveAsDialog()
         if (res == 1 && nm.trim().isNotEmpty())
         {
             const auto f = proc.bank.folderDir (fo).getChildFile (irfit::PresetBank::legalName (nm) + irfit::PresetBank::kExt);
-            proc.savePresetAs (fo, nm, f.existsAsFile());          // (the same name in the same folder: replaced)
+            proc.savePresetAs (fo, nm, f.existsAsFile(), ! modelOnlyBtn.getToggleState());          // (the same name in the same folder: replaced)
             updateStatus();
         }
     }), false);

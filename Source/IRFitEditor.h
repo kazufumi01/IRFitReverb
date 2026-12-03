@@ -110,6 +110,7 @@ private:
     juce::TooltipWindow tips { this, 700 };
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<juce::AlertWindow> dialog;
+    juce::ToggleButton modelOnlyBtn { "Model only (no IR audio in the file)" };   // (1.0.1)
     int batchSeen = 0;
     int measSeen = -1, convSeen = -1; bool dragOver = false, converting = false; double reportUntil = 0;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IRFitEditor)

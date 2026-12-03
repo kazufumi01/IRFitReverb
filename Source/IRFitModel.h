@@ -51,7 +51,7 @@ inline float floatFrom (const juce::String& text, const juce::String& bits)
 }
 inline void putF (juce::XmlElement& x, const char* name, double v) { x.setAttribute (name, juce::String (v, 6)); }
 
-inline std::unique_ptr<juce::XmlElement> modelToXml (const UserModel& m)
+inline std::unique_ptr<juce::XmlElement> modelToXml (const UserModel& m, bool withIR = true)   // (1.0.1) withIR = false: the model only, no IR audio
 {
     auto x = std::make_unique<juce::XmlElement> ("MODEL");
     x->setAttribute ("name", m.name);
@@ -73,7 +73,7 @@ inline std::unique_ptr<juce::XmlElement> modelToXml (const UserModel& m)
         putF (*i, "score", I.score); putF (*i, "labScore", I.labScore); putF (*i, "t30", I.t30); putF (*i, "edt", I.edt); putF (*i, "c80", I.c80); putF (*i, "env", I.env);
         putF (*i, "specL", I.specL); putF (*i, "specE", I.specE); putF (*i, "iacc", I.iacc); putF (*i, "ned", I.ned); putF (*i, "seconds", I.seconds);
         i->setAttribute ("renders", I.renders); i->setAttribute ("source", I.source); }
-    if (m.ir && m.ir->valid()) { auto* r = x->createNewChildElement ("IR"); r->setAttribute ("name", m.ir->name); r->addTextElement (encodeIR (*m.ir)); }
+    if (withIR && m.ir && m.ir->valid()) { auto* r = x->createNewChildElement ("IR"); r->setAttribute ("name", m.ir->name); r->addTextElement (encodeIR (*m.ir)); }
     auto* e = x->createNewChildElement ("ENGINE");
     for (auto& kv : m.eng) { auto* p = e->createNewChildElement ("P"); p->setAttribute ("id", kv.first); p->setAttribute ("v", juce::String (kv.second)); p->setAttribute ("b", floatBits (kv.second)); }
     return x;

@@ -640,13 +640,13 @@ juce::String IRFitProcessor::tableHash()
     return h;
 }
 
-std::unique_ptr<juce::XmlElement> IRFitProcessor::stateXml (bool forPreset) const
+std::unique_ptr<juce::XmlElement> IRFitProcessor::stateXml (bool forPreset, bool withIR) const
 {
     auto st = const_cast<juce::AudioProcessorValueTreeState&> (apvts).copyState(); st.setProperty ("version", JucePlugin_VersionString, nullptr);
     const auto t = trim(); st.setProperty ("trimLt", t.lt, nullptr); st.setProperty ("trimTilt", t.tilt, nullptr); st.setProperty ("trimC80", t.c80, nullptr); st.setProperty ("trimEdtr", t.edtr, nullptr);
     auto x = st.createXml(); if (x == nullptr) return nullptr;
     for (auto* c : { "MODEL", "SNAPSHOT", "ADV", "PRESETREF", "HYBRID" }) while (auto* e = x->getChildByName (c)) x->removeChildElement (e, true);
-    if (modelOn) x->addChildElement (irfit::modelToXml (model).release());
+    if (modelOn) x->addChildElement (irfit::modelToXml (model, withIR).release());
     else
     {   // the library: the knobs are enough while the factory table is the same; a snapshot of the engine in case it ever changes
         auto* s = x->createNewChildElement ("SNAPSHOT"); s->setAttribute ("table", tableHash());
@@ -772,11 +772,11 @@ bool IRFitProcessor::stepPreset (int delta)
     return r.valid() && loadPreset (r);
 }
 
-juce::File IRFitProcessor::savePresetAs (const juce::String& folder, const juce::String& name, bool overwrite)
+juce::File IRFitProcessor::savePresetAs (const juce::String& folder, const juce::String& name, bool overwrite, bool withIR)
 {
     const auto dir = bank.folderDir (folder.isEmpty() ? juce::String ("User") : folder); dir.createDirectory();
     const auto f = overwrite ? dir.getChildFile (irfit::PresetBank::legalName (name) + irfit::PresetBank::kExt) : bank.freeFile (folder, name);
-    auto x = stateXml (true); if (x == nullptr || ! x->writeTo (f)) return {};
+    auto x = stateXml (true, withIR); if (x == nullptr || ! x->writeTo (f)) return {};
     bank.scan();
     current = {}; current.folder = folder; current.name = f.getFileNameWithoutExtension(); current.file = f;
     markClean();

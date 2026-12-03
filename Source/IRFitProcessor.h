@@ -76,13 +76,14 @@ public:
     void rescanPresets() { bank.scan(); }
     bool loadPreset (const irfit::PresetRef& r);
     bool stepPreset (int delta);
-    juce::File savePresetAs (const juce::String& folder, const juce::String& name, bool overwrite = false);
+    // (1.0.1) withIR = false: "model only" - the preset keeps the fitted model but not the IR audio (no hybrid IR part on load)
+    juce::File savePresetAs (const juce::String& folder, const juce::String& name, bool overwrite = false, bool withIR = true);
     bool saveCurrentPreset();                           // over the current user preset (false: none / factory)
     bool deletePreset (const irfit::PresetRef& r);
     bool newFolder (const juce::String& name);
     bool presetDirty() const;
     juce::String presetLabel() const;
-    std::unique_ptr<juce::XmlElement> stateXml (bool forPreset) const;
+    std::unique_ptr<juce::XmlElement> stateXml (bool forPreset, bool withIR = true) const;
     bool applyStateXml (const juce::XmlElement& x, bool isPreset);
 
     // ---- (0.2.0) IR -> ALGO (message thread); the result is saved to "Converted" and played

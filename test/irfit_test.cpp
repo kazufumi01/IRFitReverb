@@ -1085,6 +1085,38 @@ int main (int argc, char** argv)
         return 0;
     }
     if (mode == "presets") return presetsCmd (File (argv[2]));
+    if (mode == "modelonly")
+    {   // (1.0.1) a "model only" preset carries no IR audio; the normal one does; both load back as the same model
+        int fails = 0; auto check = [&] (bool ok, const String& what) { std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl; if (! ok) ++fails; };
+        irfit::UserModel m; m.name = "ModelOnlyTest";
+        auto p0 = std::make_unique<IRFitProcessor>(); p0->loadModel (0);
+        for (auto* pr : p0->engine().getParameters())
+            if (auto* rp = dynamic_cast<RangedAudioParameter*> (pr)) m.eng.push_back ({ rp->getParameterID(), p0->engine().value (rp->getParameterID().toRawUTF8()) });
+        m.fillCoreFromEng();
+        auto ir = std::make_shared<irfit::IRData>(); ir->name = "noise"; ir->L.resize (48000); ir->R.resize (48000);
+        Random rnd (1); for (size_t i = 0; i < ir->L.size(); ++i) { const float e = std::exp (-6.9f * (float) i / 48000.0f); ir->L[i] = (rnd.nextFloat() * 2 - 1) * e; ir->R[i] = (rnd.nextFloat() * 2 - 1) * e; }
+        m.ir = ir;
+        auto withIr = irfit::modelToXml (m, true), noIr = irfit::modelToXml (m, false);
+        check (withIr->getChildByName ("IR") != nullptr, "modelToXml (withIR) has <IR>");
+        check (noIr->getChildByName ("IR") == nullptr, "modelToXml (model only) has no <IR>");
+        const auto sz1 = withIr->toString().length(), sz2 = noIr->toString().length();
+        std::cout << "  size with IR " << sz1 << " chars, model only " << sz2 << " chars" << std::endl;
+        check (sz2 < sz1 / 4, "model only is much smaller");
+        irfit::UserModel back;
+        check (irfit::modelFromXml (*noIr, back) && back.valid() && back.ir == nullptr && back.eng.size() == m.eng.size(), "model only loads back (same engine, no IR)");
+        // through the processor: a preset file in a temporary folder
+        auto tmp = File::getSpecialLocation (File::tempDirectory).getChildFile ("irfit_modelonly"); tmp.deleteRecursively(); tmp.createDirectory();
+        setenv ("IRFIT_PRESET_DIR", tmp.getFullPathName().toRawUTF8(), 1);
+        auto p = std::make_unique<IRFitProcessor>(); p->activateModel (m, true);
+        const auto f1 = p->savePresetAs ("Test", "with", false, true), f2 = p->savePresetAs ("Test", "only", false, false);
+        const auto t1 = f1.loadFileAsString(), t2 = f2.loadFileAsString();
+        check (f1.existsAsFile() && t1.contains ("<IR "), "preset (normal) contains the IR audio");
+        check (f2.existsAsFile() && ! t2.contains ("<IR ") && t2.contains ("<MODEL"), "preset (model only) has the model and no IR audio");
+        std::cout << "  files: " << f1.getSize() << " / " << f2.getSize() << " bytes" << std::endl;
+        tmp.deleteRecursively();
+        std::cout << (fails ? "FAILED " : "ALL OK ") << fails << std::endl;
+        return fails ? 1 : 0;
+    }
     if (mode == "cancel") return cancelCmd (File (argv[2]));
     if (mode == "shot") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return shotCmd (f2); }
     if (mode == "prep") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return prepCmd (f2); }
