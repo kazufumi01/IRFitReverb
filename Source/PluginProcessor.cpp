@@ -49,6 +49,9 @@ void ERProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     curS = settings(); post.set (curS); post.reset();
     curSrc = (int) value ("src"); curIrMode = (int) value ("irMode"); curConv = curSrc == 2 && curIrMode == 1; curPreMs = value ("predelay");
     trans = Trans::normal; tGain = 1; transSeen = transReq.load();
+    // (1.0.1) prepareToPlay has taken every setting at once: a tail snap left pending by a state load (KeepLocked) would fade the
+    // tail out and clear the FDN in the first ~20 ms, so the first note after a prepare (insert, bounce start) lost its tail
+    snapReq = false; snapState = 0; snapG = 1.0f; lastTailKey = -1;
     lastSnap.fill (-1e9f);
     rebuildTaps (true);
     eCur = curConv ? convE.load() : tapEnergyDb (shaped);
