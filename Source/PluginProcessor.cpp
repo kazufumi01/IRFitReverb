@@ -251,6 +251,7 @@ rv::TailSettings ERProcessor::tailSettings (double) const
     t.engine = (int) value ("tEng");
     t.gravity = value ("aGrav") / 100.0; t.feedback = value ("aFb") / 100.0;
     t.flatSpread = flatBuildUp;
+    t.dense = tailDense.load (std::memory_order_relaxed);
     t.spreadMs = value ("tSpread"); t.shape = value ("tShape") / 100.0; t.bassWidth = value ("tBassW") / 100.0; t.fill = value ("tFill") / 100.0; t.spreadHi = value ("tSpreadHi") / 100.0;
     if (tailDual())
     {   // (0.10.3) connected rooms: two slopes. Fast and slow reverb times per band from the coupled-room model, each with the edited curve as a trim
@@ -814,7 +815,7 @@ void ERProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuff
         const double want2 = juce::jlimit (0.0, (double) len - 4, (pre + X) * sr / 1000.0);
         // (0.8.1) a preset / the tail's type or source changed: the tail fades out (6 ms), every glide jumps to the new settings, and it fades back in
         {
-            const int key = (int) value ("tEng") + 8 * tsrc + 64 * (value ("tRoom") > 0.5f ? 1 : 0) + 128 * (int) value ("tBody") + 512 * (int) value ("tIrSel") + 1024 * (tailDual() ? 1 : 0) + 2048 * (tailEdt() ? 1 : 0);
+            const int key = (int) value ("tEng") + 8 * tsrc + 64 * (value ("tRoom") > 0.5f ? 1 : 0) + 128 * (int) value ("tBody") + 512 * (int) value ("tIrSel") + 1024 * (tailDual() ? 1 : 0) + 2048 * (tailEdt() ? 1 : 0) + 4096 * (tailDense.load (std::memory_order_relaxed) != 0 ? 1 : 0);
             if (key != lastTailKey) { if (lastTailKey >= 0) snapReq = true; lastTailKey = key; }
             if (snapReq.exchange (false) && snapState == 0 && snapEnabled) snapState = 1;
             if (snapState == 1 && snapG <= 0.0f)

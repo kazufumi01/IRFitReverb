@@ -58,6 +58,7 @@ public:
     juce::StringArray lockedIds() const; bool isLocked (const juce::String& id) const; void setLocked (const juce::String& id, bool on);
     std::atomic<double> tailGlideLim { 0.05 };
     double debugDelay (int k) const { return k == 0 ? tdCur : fdn.lineLen (15, k == 2); }      // (tests: samples)                 // (IR Fit Reverb 0.2.1) the largest pitch shift while the tail's delays move
+    std::atomic<int> tailDense { 0 };                   // (IR Fit 1.0.2) rv::TailSettings::dense, set by the product each block (0 = the original tail)
     std::atomic<bool> snapReq { false }; int snapState = 0, lastTailKey = -1; float snapG = 1.0f; bool snapOn = false, snapEnabled = true; std::vector<float> snapBuf;     // (0.8.1) no morph on loads
     struct KeepLocked { explicit KeepLocked (ERProcessor&); ~KeepLocked(); ERProcessor& p; std::vector<std::pair<juce::String, float>> v; };
     void applyPreset (int index);

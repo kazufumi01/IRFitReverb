@@ -352,6 +352,11 @@ IRFitEditor::IRFitEditor (IRFitProcessor& p) : juce::AudioProcessorEditor (p), p
     addAndMakeVisible (character); addAndMakeVisible (era);
     chA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "character", character);
     erA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "era", era);
+    tailQ.addItemList ({ "Tail: Classic", "Tail: Dense" }, 1);
+    tailQ.setTooltip (juce::String::fromUTF8 ("Classic = 1.0.1 までの響き。Dense = 金属的な鳴り・揺れ（ディレイ感）を抑えた、密で滑らかなテール（残響時間は同じ）。\n"
+                                             "Classic = the tail up to 1.0.1. Dense = a smoother, denser tail without metallic ringing or flutter (same reverb time)."));
+    addAndMakeVisible (tailQ);
+    tqA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "tailQuality", tailQ);
     // the preset bar
     nameBtn.getProperties().set ("comboLook", true);
     nameBtn.setTooltip ("Presets: factory (by character) and yours (by folder). IR conversions are saved in \"Converted\".");
@@ -722,7 +727,8 @@ void IRFitEditor::resized()
     saveBtn.setBounds (580, 14, 52, 26); moreBtn.setBounds (636, 14, 30, 26);
     loadBtn.setBounds (getWidth() - 122, 14, 110, 26);
     character.setBounds (82, 56, 106, 22); era.setBounds (224, 56, 148, 22);
-    status.setBounds (382, 56, getWidth() - 382 - 104, 22);
+    tailQ.setBounds (382, 56, 118, 22);
+    status.setBounds (508, 56, getWidth() - 508 - 104, 22);
     advBtn.setBounds (getWidth() - 98, 56, 88, 22);
     tail.setBounds (10, 86, getWidth() - 20, 172); advPanel.setBounds (tail.getBounds());
     { auto r = tail.getBounds().reduced (40, 30); overlay.setBounds (r); cancelBtn.setBounds (r.getRight() - 96, r.getY() + 12, 80, 24); }

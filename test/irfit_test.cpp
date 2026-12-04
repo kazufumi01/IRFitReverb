@@ -1117,6 +1117,42 @@ int main (int argc, char** argv)
         std::cout << (fails ? "FAILED " : "ALL OK ") << fails << std::endl;
         return fails ? 1 : 0;
     }
+    if (mode == "dense")
+    {   // (1.0.2) Tail: Classic (default, the old sound) / Dense; the state keeps it; Dense keeps the level and stays finite
+        int fails = 0; auto check = [&] (bool ok, const String& what) { std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl; if (! ok) ++fails; };
+        auto render = [] (IRFitProcessor& p, float q, AudioBuffer<float>& out)
+        {
+            if (auto* r = p.apvts.getParameter ("refine")) r->setValueNotifyingHost (0.0f);
+            if (auto* m = p.apvts.getParameter ("mix")) m->setValueNotifyingHost (1.0f);
+            if (auto* t = p.apvts.getParameter ("tailQuality")) t->setValueNotifyingHost (q);
+            p.setPlayConfigDetails (2, 2, 48000, 512); p.prepareToPlay (48000, 512);
+            out.setSize (2, 48000 * 3); out.clear(); out.setSample (0, 0, 1.0f); out.setSample (1, 0, 1.0f);
+            for (int pos = 0; pos < out.getNumSamples(); pos += 512) { AudioBuffer<float> v (out.getArrayOfWritePointers(), 2, pos, std::min (512, out.getNumSamples() - pos)); MidiBuffer mm; p.processBlock (v, mm); }
+        };
+        auto energy = [] (const AudioBuffer<float>& b, double t0, double t1) { double e = 0; for (int c = 0; c < 2; ++c) for (int i = (int) (t0 * 48000); i < (int) (t1 * 48000); ++i) e += (double) b.getSample (c, i) * b.getSample (c, i); return 10 * std::log10 (e + 1e-30); };
+        for (int entry : { 4, 25, 76 })
+        {
+            auto a = std::make_unique<IRFitProcessor>(); a->loadModel (entry);
+            auto b = std::make_unique<IRFitProcessor>(); b->loadModel (entry);
+            check (a->apvts.getRawParameterValue ("tailQuality")->load() < 0.5f, "entry " + String (entry) + ": Tail defaults to Classic");
+            AudioBuffer<float> ca, cb; render (*a, 0.0f, ca); render (*b, 1.0f, cb);
+            check (a->engine().tailDense.load() == 0 && b->engine().tailDense.load() == (4 | 8 | 16), "engine gets the flags");
+            bool fin = true; for (int c = 0; c < 2; ++c) for (int i = 0; i < cb.getNumSamples(); ++i) fin = fin && std::isfinite (cb.getSample (c, i));
+            check (fin && ! b->nonFinite.load(), "Dense output finite");
+            const double ea = energy (ca, 0.1, 1.5), eb = energy (cb, 0.1, 1.5), ed = energy (cb, 0.05, 0.06);
+            std::cout << "    tail energy 0.1-1.5 s: classic " << ea << " dB, dense " << eb << " dB" << std::endl;
+            check (std::abs (ea - eb) < 3.0, "Dense keeps the tail level (+-3 dB)");
+            check (ed > -200, "Dense not silent");
+            double diff = 0; for (int c = 0; c < 2; ++c) for (int i = 0; i < ca.getNumSamples(); ++i) diff += std::pow ((double) ca.getSample (c, i) - cb.getSample (c, i), 2.0);
+            check (10 * std::log10 (diff + 1e-30) > ea - 20, "Dense differs from Classic");
+            // state round trip
+            MemoryBlock mb; b->getStateInformation (mb);
+            auto c = std::make_unique<IRFitProcessor>(); c->setStateInformation (mb.getData(), (int) mb.getSize());
+            check (c->apvts.getRawParameterValue ("tailQuality")->load() > 0.5f, "state keeps Dense");
+        }
+        std::cout << (fails ? "FAILED " : "ALL OK ") << fails << std::endl;
+        return fails ? 1 : 0;
+    }
     if (mode == "cancel") return cancelCmd (File (argv[2]));
     if (mode == "shot") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return shotCmd (f2); }
     if (mode == "prep") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return prepCmd (f2); }

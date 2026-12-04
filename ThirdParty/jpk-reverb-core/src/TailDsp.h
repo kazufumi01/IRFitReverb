@@ -181,7 +181,14 @@ struct TailSettings
     double fill = 0;                                           // 0.7.2: onset fill (Hall engine): extra outputs part-way along each line, 0..1
     // 0.10.3: two slopes (connected rooms): a second FDN with its own reverb time and size, mixed in (levels are amplitudes: sqrt of the energy shares)
     bool dual = false; RTCurve rt2; double sizeMs2 = 80, gain1 = 1, gain2 = 0, delay2Ms = 0;
+    // core 0.2.0: denser FDN (bit flags, 0 = the original). 1: pseudo-random in/out sign vectors (the Walsh patterns with the
+    // Hadamard matrix fold a pass's energy into one line, heard as flutter and L/R correlation); 2: line lengths spread
+    // geometrically over 0.30..1.0 of the size and rounded to primes (the even spread shares a common period);
+    // 4: a short allpass in every line (echo density grows much faster, the modal peaks blur); 8: no build-up FIR (Spread);
+    // 16: size floor (the longest line >= 30 ms per second of mid reverb time). IR Fit Reverb's "Dense" tail = 4 | 8 | 16.
+    int dense = 0;
 };
+inline int& tailDenseOverride() { static int v = -1; return v; }   // (tests / lab) >= 0 forces TailSettings::dense
 
 // ---------------------------------------------------------------------------
 //  0.6.1: build-up ("Spread" / "Shape"): the tail's input goes through a sparse random FIR (velvet noise, ~1 tap per ms)
@@ -552,6 +559,7 @@ public:
         mask = (int) len - 1;
         for (auto& b : buf) b.assign (len, 0.0f);
         for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) { apBuf[c][k].assign ((size_t) (0.02 * sr) + 4, 0.0f); apPos[c][k] = 0; }
+        for (auto& b : lapBuf) b.assign ((size_t) (0.004 * sr) + 8, 0.0f);
         reset(); configured = false;
     }
     void reset()
@@ -561,6 +569,7 @@ public:
         for (auto& f : filt) for (auto& q : f) q.reset();
         for (auto& a : sz1) for (auto& v : a) v = 0; for (auto& a : sz2) for (auto& v : a) v = 0;
         for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) std::fill (apBuf[c][k].begin(), apBuf[c][k].end(), 0.0f);
+        for (auto& b : lapBuf) std::fill (b.begin(), b.end(), 0.0f); for (auto& p : lapPos) p = 0;
         w = 0; inGain = freezeIn ? 0.0f : 1.0f;
     }
     // control rate (when the settings change)
@@ -568,18 +577,34 @@ public:
     {
         // line lengths: spread over 0.45..1.0 of the size, mutually prime-ish ratios
         static const double ratio[N] = { 0.451, 0.487, 0.521, 0.559, 0.593, 0.631, 0.667, 0.703, 0.739, 0.773, 0.811, 0.847, 0.883, 0.919, 0.957, 1.0 };
+        // (dense & 2) geometric 0.30..1.0, the order shuffled so neighbouring lines (Hadamard pairs) are not similar
+        static const double ratioD[N] = { 1.0, 0.383, 0.708, 0.300, 0.866, 0.455, 0.596, 0.333, 0.931, 0.419, 0.651, 0.552, 0.786, 0.364, 0.510, 0.479 };
+        dense = tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense;
+        // (dense & 16) size floor: the loop's total delay sets the modal density; a short loop with a long decay rings (metallic).
+        // the longest line is kept >= 30 ms per second of mid reverb time (2 s -> 60 ms)
+        double sizeMs = t.sizeMs;
+        if (dense & 16) { const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]); sizeMs = std::max (sizeMs, std::min (150.0, 30.0 * rtMid)); }
         modTarget = (float) (clampd (t.modDepthMs, 0, 20) * sr / 1000.0); if (! configured) modDepth = modTarget;
         for (int i = 0; i < N; ++i)
         {
-            target[i] = std::round (clampd (t.sizeMs * ratio[i] * sr / 1000.0, 8.0, (double) mask - 0.03 * sr - 8));
+            target[i] = std::round (clampd (sizeMs * ((dense & 2) ? ratioD[i] : ratio[i]) * sr / 1000.0, 8.0, (double) mask - 0.03 * sr - 8));
+            if (dense & 2) target[i] = nearPrime (target[i]);
             if (instant || ! configured) cur[i] = target[i];
             rate[i] = (float) (2 * kPi * t.modRate * (0.83 + 0.034 * i) / sr);
+        }
+        // (dense & 4) in-loop allpasses: 0.6..3.4 ms, primes, scaled down for small sizes (at most a sixth of the line)
+        for (int i = 0; i < N; ++i)
+        {
+            static const double lapMs[N] = { 1.13, 2.71, 0.61, 3.37, 1.71, 0.89, 2.29, 1.37, 3.07, 0.73, 1.97, 2.53, 1.01, 2.93, 1.53, 0.97 };
+            const double want = std::min (lapMs[i] * sr / 1000.0, target[i] / 6.0);
+            lapLen[i] = std::max (3, std::min ((int) lapBuf[i].size() - 1, (int) nearPrime (std::round (want))));
         }
         // absorption per line: the attenuation per pass that gives the reverb time in every band
         for (int i = 0; i < N; ++i)
         {
             double tgt[kBands], g[kBands];
-            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * target[i] / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
+            const double loopLen = target[i] + ((dense & 4) ? (double) lapLen[i] : 0.0);
+            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
             geq.gains (tgt, g);
             geq.refine (tgt, g, 2);
             for (int k = 0; k < kBands; ++k)
@@ -588,6 +613,16 @@ public:
                 if (instant || ! configured) { gCur[i][k] = gTgt[i][k]; applyGain (i, k); }
             }
         }
+        // (dense) the tail's energy goes with 1 / loop length at a given reverb time: longer loops (size floor, in-loop allpasses)
+        // would play it quieter, so the output makes it up (the original lengths at the set size are the reference)
+        if (dense & (4 | 16 | 2))
+        {
+            double a = 0, b = 0;
+            for (int i = 0; i < N; ++i) { a += t.sizeMs * ratio[i]; b += target[i] * 1000.0 / sr + ((dense & 4) ? lapLen[i] * 1000.0 / sr : 0.0); }
+            compTarget = (float) std::sqrt (std::max (1.0, b) / std::max (1.0, a));
+        }
+        else compTarget = 1.0f;
+        if (instant || ! configured) comp = compTarget;
         // input diffusion: 4 allpasses per channel
         static const double apMs[2][4] = { { 1.31, 2.27, 3.71, 5.33 }, { 1.43, 2.41, 3.97, 5.71 } };
         for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k)
@@ -662,6 +697,14 @@ public:
                 const float xm = fr + 1, x1 = fr - 1, x2 = fr - 2;
                 y[i] = -fr * x1 * x2 * (1.0f / 6.0f) * sm + xm * x1 * x2 * 0.5f * s0 - xm * fr * x2 * 0.5f * s1 + xm * fr * x1 * (1.0f / 6.0f) * s2;
             }
+            if (dense & 4)
+                for (int i = 0; i < N; ++i)
+                {
+                    auto& b = lapBuf[(size_t) i]; int& p = lapPos[i];
+                    const float d = b[(size_t) p], v = y[i] + kLapG * d;
+                    b[(size_t) p] = v; if (++p >= lapLen[i]) p = 0;
+                    y[i] = d - kLapG * v;
+                }
             // absorption: band by band, all 16 lines at once
             for (int k = 0; k < kBands; ++k)
             {
@@ -674,7 +717,8 @@ public:
                 }
             }
             float oL = 0, oR = 0;
-            for (int i = 0; i < N; ++i) { oL += (i & 1) ? -y[i] : y[i]; oR += ((i >> 1) & 1) ? -y[i] : y[i]; }
+            if (dense & 1) for (int i = 0; i < N; ++i) { oL += kOutL[i] * y[i]; oR += kOutR[i] * y[i]; }
+            else for (int i = 0; i < N; ++i) { oL += (i & 1) ? -y[i] : y[i]; oR += ((i >> 1) & 1) ? -y[i] : y[i]; }
             // onset fill: the same lines read a third and two thirds of the way along. What went in arrives there sooner,
             // so the tail is dense from its start (no gap between the ER and the tail); the decay is unchanged (not fed back)
             fillCur += (fillTarget - fillCur) * 0.0005f;
@@ -707,9 +751,11 @@ public:
                 }
                 fbW = (fbW + 1) & kFbMask;
             }
-            for (int i = 0; i < N; ++i) buf[(size_t) i][(size_t) w] = y[i] * 0.25f + ((i & 1) ? iR : iL) * ((i & 2) ? -1.0f : 1.0f);
+            if (dense & 1) for (int i = 0; i < N; ++i) buf[(size_t) i][(size_t) w] = y[i] * 0.25f + kInL[i] * iL + kInR[i] * iR;
+            else for (int i = 0; i < N; ++i) buf[(size_t) i][(size_t) w] = y[i] * 0.25f + ((i & 1) ? iR : iL) * ((i & 2) ? -1.0f : 1.0f);
             w = (w + 1) & mask;
-            outL[s] = oL * 0.35f; outR[s] = oR * 0.35f;
+            comp += (compTarget - comp) * 0.0005f;
+            outL[s] = oL * 0.35f * comp; outR[s] = oR * 0.35f * comp;
         }
     }
     double sampleRate() const { return mask > 0 ? sr : 0.0; }       // 0 until prepared
@@ -726,6 +772,19 @@ private:
     std::vector<float> apBuf[2][4]; int apPos[2][4] {}, apLen[2][4] {}; float apG = 0.5f, apTarget = 0.5f;
     static constexpr int kFbMask = 2047; std::array<std::array<float, 2048>, N> fbBuf {}; int fbW = 0;   // (1.2) feedback-path modulation (depth <= 20 ms clamp = 960 samples)
     float modFbT = 0, modFbC = 0, fbMean = 0;
+    // (core 0.2.0) dense
+    int dense = 0; float comp = 1.0f, compTarget = 1.0f; std::array<std::vector<float>, N> lapBuf; int lapPos[N] {}, lapLen[N] {}; static constexpr float kLapG = 0.5f;
+    // pseudo-random signs (not Walsh rows); L and R orthogonal, each input on 8 lines as before
+    static constexpr float kInL[N]  = { 1.0f, 0, -1.0f, 0, 1.0f, 0, 0, -1.0f, 0, 1.0f, -1.0f, 0, 1.0f, 0, 0, -1.0f };
+    static constexpr float kInR[N]  = { 0, 1.0f, 0, 1.0f, 0, -1.0f, 1.0f, 0, -1.0f, 0, 0, 1.0f, 0, -1.0f, 1.0f, 0 };
+    static constexpr float kOutL[N] = { 1, -1, -1, 1, 1, 1, -1, 1, -1, -1, 1, -1, 1, 1, -1, -1 };
+    static constexpr float kOutR[N] = { 1, 1, -1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, 1, 1, -1 };
+    static double nearPrime (double x)
+    {
+        auto prime = [] (long n) { if (n < 2) return false; for (long d = 2; d * d <= n; ++d) if (n % d == 0) return false; return true; };
+        const long n = (long) x; for (long k = 0; k < 2000; ++k) { if (prime (n + k)) return (double) (n + k); if (prime (n - k)) return (double) (n - k); }
+        return x;
+    }
     float inGain = 1, fillCur = 0, fillTarget = 0; bool freezeIn = false, configured = false;
     float gTgt[N][kBands] {}, gCur[N][kBands] {}; double pkC[kBands] {}, pkAl[kBands] {}; unsigned gCount = 0;
 };
@@ -1176,8 +1235,11 @@ public:
         }
         splitOn = t.spreadMs >= 1.0;                                 // (always split while Spread is on: a change of the ratio then only crossfades the taps, no path switch)
         spread.flat = spreadH.flat = t.flatSpread; spreadH.seedBase = 3777;
-        spread.set (t.spreadMs, t.shape); if (instant) spread.setInstant();
-        spreadH.set (splitOn ? t.spreadMs * t.spreadHi : 0.0, t.shape); if (instant) spreadH.setInstant();
+        // (core 0.2.0, dense & 8) no build-up FIR: its fixed fine spectrum stays in the whole tail (+-3 dB ripple); the in-loop allpasses build the density instead
+        const int dn = tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense;
+        const double spMs = (dn & 8) ? 0.0 : t.spreadMs;
+        spread.set (spMs, t.shape); if (instant) spread.setInstant();
+        spreadH.set (splitOn ? spMs * t.spreadHi : 0.0, t.shape); if (instant) spreadH.setInstant();
         bassW = (float) std::clamp (t.bassWidth, 0.0, 1.0); if (instant || ! configured) bwCur = bassW;
         const int e = juce::jlimit (0, kEngines - 1, t.engine);
         if (instant || ! configured) { eng = e; for (int i = 0; i < kEngines; ++i) w[i] = i == e ? 1.0f : 0.0f; if (e == 3) amb.reset(); }
