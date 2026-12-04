@@ -177,6 +177,7 @@ struct TailSettings
     double bassWidth = 1;                                      // 0.6.1: the tail's width below ~250 Hz (0 = mono .. 1 = as is)
     double spreadHi = 1;                                       // 0.7.3: the build-up time of the band above ~1.5 kHz, as a ratio of Spread (1 = the same)
     bool flatSpread = false;                                   // (IR Fit 0.3.2) the build-up as a flat dense FIR (flatbu)
+    double modFb = 0;                                          // 1.2: the share of the modulation in the feedback path (0 = at the read)
     double fill = 0;                                           // 0.7.2: onset fill (Hall engine): extra outputs part-way along each line, 0..1
     // 0.10.3: two slopes (connected rooms): a second FDN with its own reverb time and size, mixed in (levels are amplitudes: sqrt of the energy shares)
     bool dual = false; RTCurve rt2; double sizeMs2 = 80, gain1 = 1, gain2 = 0, delay2Ms = 0;
@@ -556,6 +557,7 @@ public:
     void reset()
     {
         for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f);
+        for (auto& b : fbBuf) b.fill (0.0f); fbW = 0;
         for (auto& f : filt) for (auto& q : f) q.reset();
         for (auto& a : sz1) for (auto& v : a) v = 0; for (auto& a : sz2) for (auto& v : a) v = 0;
         for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) std::fill (apBuf[c][k].begin(), apBuf[c][k].end(), 0.0f);
@@ -593,6 +595,7 @@ public:
         apTarget = (float) (clampd (t.diffusion, 0, 1) * 0.72); if (! configured) apG = apTarget;
         fillTarget = (float) clampd (t.fill, 0, 1); if (instant || ! configured) fillCur = fillTarget;
         freezeIn = t.freeze;
+        modFbT = (float) clampd (t.modFb, 0, 1); if (instant || ! configured) modFbC = modFbT;
         configured = true;
     }
     // the loop gains glide (a jump in a recursive filter's coefficients clicks): every 16 samples, ~50 ms
@@ -628,6 +631,8 @@ public:
         for (int s = 0; s < n; ++s)
         {
             if ((++gCount & 15) == 0) glideGains();
+            modFbC += (modFbT - modFbC) * 0.0005f;                 // (1.2) the feedback share glides too
+            fbMean = modFbC > 1e-4f ? 2.0f + modFbC * modDepth * 0.5f : 0.0f;   // the feedback delay's mean, taken off the lines
             modDepth += (modTarget - modDepth) * 0.0005f;          // depth glides (~40 ms): a jump would move the read position
             apG += (apTarget - apG) * 0.0005f;                     // so does the diffusion (an allpass coefficient jump clicks)
             // input diffusion
@@ -647,7 +652,7 @@ public:
             {
                 cur[i] += std::clamp ((target[i] - cur[i]) * glide, -glideLim, glideLim);      // at most 5 % pitch while the size moves (glideLim: the product sets less)
                 ph[i] += rate[i]; if (ph[i] > (float) (2 * kPi)) ph[i] -= (float) (2 * kPi);
-                const double d = cur[i] + (modDepth > 0 ? modDepth * (1.0 - fastSin (ph[i] - (float) kPi)) * 0.5 : 0.0);
+                const double d = cur[i] - fbMean + (modDepth > 0 ? (1.0f - modFbC) * modDepth * (1.0 - fastSin (ph[i] - (float) kPi)) * 0.5 : 0.0);
                 const int di = (int) d; const float fr = (float) (d - di);
                 const auto& b = buf[(size_t) i];
                 // 3rd-order Lagrange: linear interpolation would be a low-pass on every pass round the loop
@@ -688,6 +693,20 @@ public:
             // Hadamard 16 (orthonormal: / 4)
             for (int h = 1; h < N; h <<= 1) for (int k = 0; k < N; k += h << 1) for (int j = k; j < k + h; ++j) { const float u = y[j], v = y[j + h]; y[j] = u + v; y[j + h] = u - v; }
             const float iL = x[0] * inGain, iR = x[1] * inGain;
+            if (modFbC > 1e-4f)
+            {   // (1.2) modulation in the feedback path: each pass round the loop adds its share; the input below is written unmodulated
+                const float dep = modFbC * modDepth;
+                for (int i = 0; i < N; ++i)
+                {
+                    auto& fb = fbBuf[(size_t) i]; fb[(size_t) fbW] = y[i];
+                    const float dd = 2.0f + dep * (1.0f - fastSin (ph[i] + 1.3f - (float) kPi)) * 0.5f;
+                    const int di = (int) dd; const float fr = dd - (float) di;
+                    const float sm = fb[(size_t) ((fbW - di + 1) & kFbMask)], s0 = fb[(size_t) ((fbW - di) & kFbMask)], s1 = fb[(size_t) ((fbW - di - 1) & kFbMask)], s2 = fb[(size_t) ((fbW - di - 2) & kFbMask)];
+                    const float xm = fr + 1, x1 = fr - 1, x2 = fr - 2;
+                    y[i] = -fr * x1 * x2 * (1.0f / 6.0f) * sm + xm * x1 * x2 * 0.5f * s0 - xm * fr * x2 * 0.5f * s1 + xm * fr * x1 * (1.0f / 6.0f) * s2;
+                }
+                fbW = (fbW + 1) & kFbMask;
+            }
             for (int i = 0; i < N; ++i) buf[(size_t) i][(size_t) w] = y[i] * 0.25f + ((i & 1) ? iR : iL) * ((i & 2) ? -1.0f : 1.0f);
             w = (w + 1) & mask;
             outL[s] = oL * 0.35f; outR[s] = oR * 0.35f;
@@ -705,6 +724,8 @@ public:
 private:
     double cur[N] {}, target[N] {}; float ph[N] {}, rate[N] {}, modDepth = 0, modTarget = 0;
     std::vector<float> apBuf[2][4]; int apPos[2][4] {}, apLen[2][4] {}; float apG = 0.5f, apTarget = 0.5f;
+    static constexpr int kFbMask = 2047; std::array<std::array<float, 2048>, N> fbBuf {}; int fbW = 0;   // (1.2) feedback-path modulation (depth <= 20 ms clamp = 960 samples)
+    float modFbT = 0, modFbC = 0, fbMean = 0;
     float inGain = 1, fillCur = 0, fillTarget = 0; bool freezeIn = false, configured = false;
     float gTgt[N][kBands] {}, gCur[N][kBands] {}; double pkC[kBands] {}, pkAl[kBands] {}; unsigned gCount = 0;
 };
@@ -1393,7 +1414,13 @@ struct MasterEQ
 {
     static constexpr int NB = 6;
     BQ b[2][NB]; SlopeFilter hp, lp; bool on = true;
-    void set (const EqBand* bands, double hpHz, double lpHz, double sr, bool enabled)
+    SlopeFilter bl[4]; double blKHz = 20;           // (1.1.2) output band limit: 4 x 8th order (~190 dB/oct, -12 dB at the limit); 20 kHz = off
+    void setBandLimit (double kHz, double sr)
+    {
+        blKHz = kHz; const bool en = kHz < 19.95; const double fc = std::min (kHz * 1000.0, sr * 0.45);
+        for (auto& f : bl) f.set (false, fc, 5, sr, en);
+    }
+    void set (const EqBand* bands, double hpHz, double lpHz, double sr, bool enabled, int hpSlope = 1, int lpSlope = 1)      // (RAL 1.2: the cut slopes)
     {
         on = enabled;
         for (int c = 0; c < 2; ++c)
@@ -1405,16 +1432,17 @@ struct MasterEQ
                 else t.peak (e.f, e.q, e.g, sr);
                 t.z1 = b[c][i].z1; t.z2 = b[c][i].z2; b[c][i] = t;
             }
-        hp.set (true, hpHz, 1, sr, hpHz > 20.5); lp.set (false, lpHz, 1, sr, lpHz < 19900);
+        hp.set (true, hpHz, hpSlope, sr, hpHz > 20.5); lp.set (false, lpHz, lpSlope, sr, lpHz < 19900);
     }
     inline float run (float x, int c)
     {
+        for (auto& f : bl) x = f.run (x, c);              // (1.1.2) the band limit works with the EQ off too
         if (! on) return x;
         x = hp.run (x, c); x = lp.run (x, c);
         for (int i = 0; i < NB; ++i) x = b[c][i].run (x);
         return x;
     }
-    void reset() { for (auto& c : b) for (auto& f : c) f.reset(); hp.reset(); lp.reset(); }
+    void reset() { for (auto& c : b) for (auto& f : c) f.reset(); hp.reset(); lp.reset(); for (auto& f : bl) f.reset(); }
     double magDb (double f, double sr) const
     {
         if (! on) return 0;
@@ -1437,6 +1465,26 @@ struct Measure
     double t30Wide = 0, edtWide = 0, c80 = 0, d50 = 0, iacc = 0;
     bool valid = false;
 };
+// (1.2) the tail's match to an IR, as the ER's (er::dist): each part scaled so 1 = clearly different, score = 100 exp (-0.55 total).
+// T30 per band (rms of the log ratio; 15 % = 1), EDT (20 % = 1), C80 (3 dB = 1). Both measured from the direct sound.
+struct TailDist { double t30 = 0, edt = 0, c80 = 0, total = 0; int score = 0; bool valid = false; };
+inline TailDist tailDist (const Measure& ir, const Measure& now)
+{
+    TailDist d; if (! ir.valid || ! now.valid) return d;
+    double s = 0; int n = 0;
+    for (int k = 1; k < kMBands - 1; ++k) if (ir.t30[(size_t) k] > 0 && now.t30[(size_t) k] > 0) { const double l = std::log (now.t30[(size_t) k] / ir.t30[(size_t) k]); s += l * l; ++n; }
+    if (n == 0) return d;
+    d.t30 = std::sqrt (s / n) / std::log (1.15);
+    d.edt = ir.edtWide > 0 && now.edtWide > 0 ? std::abs (std::log (now.edtWide / ir.edtWide)) / std::log (1.2) : 0;
+    d.c80 = std::abs (now.c80 - ir.c80) / 3.0;
+    const double W[3] = { 1.5, 1.0, 1.0 }, v[3] = { d.t30, d.edt, d.c80 };
+    double num = 0, den = 0; for (int i = 0; i < 3; ++i) { num += W[i] * v[i] * v[i]; den += W[i]; }
+    d.total = std::sqrt (num / den); d.score = (int) std::lround (100 * std::exp (-0.55 * d.total)); d.valid = true;
+    return d;
+}
+// ER and tail together: the two totals in equal parts
+inline int combinedScore (double erTotal, double tailTotal) { return (int) std::lround (100 * std::exp (-0.55 * std::sqrt (0.5 * (erTotal * erTotal + tailTotal * tailTotal)))); }
+
 // decay time from the backward-integrated energy: fit between a dB and b dB, scaled to 60 dB
 inline double decayFit (const std::vector<double>& edc, double sr, double a, double b)
 {

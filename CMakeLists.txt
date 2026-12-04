@@ -49,6 +49,8 @@ juce_add_plugin(IRFitReverb
   COPY_PLUGIN_AFTER_BUILD ${ER_COPY})
 
 target_sources(IRFitReverb PRIVATE Source/IRFitProcessor.cpp Source/IRFitEditor.cpp Source/IRFitConvert.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+# jpk-reverb-core (shared DSP, synced by jpk-reverb-core/tools/vendor.sh; do not edit the copy)
+target_include_directories(IRFitReverb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/jpk-reverb-core/src)
 if(MSVC)
   target_compile_options(IRFitReverb PRIVATE /utf-8 /bigobj)
 endif()

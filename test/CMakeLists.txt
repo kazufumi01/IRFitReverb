@@ -31,7 +31,7 @@ target_sources(IRFitTest PRIVATE
   ${PLUG}/Source/IRFitConvert.cpp
   ${PLUG}/Source/PluginProcessor.cpp
   ${PLUG}/Source/PluginEditor.cpp)
-target_include_directories(IRFitTest PRIVATE ${PLUG}/Source)
+target_include_directories(IRFitTest PRIVATE ${PLUG}/Source ${PLUG}/ThirdParty/jpk-reverb-core/src)
 target_compile_definitions(IRFitTest PRIVATE
   IRFIT_PRODUCT=1
   JUCE_WEB_BROWSER=0
