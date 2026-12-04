@@ -1212,7 +1212,7 @@ public:
     static constexpr double kMaxMs = FdnCore::kMaxMs;
     static constexpr int kEngines = 4;                         // 0 FDN (rooms / halls), 1 plate, 2 spring, 3 ambient
     void prepare (double s) { fdn.prepare (s); fdn2.prepare (s, 400.0); d2L.assign ((size_t) (0.25 * s) + 8, 0.0f); d2R.assign (d2L.size(), 0.0f); d2w = 0; plate.prepare (s); spring.prepare (s); amb.prepare (s); sr = s; spread.prepare (s); spreadH.prepare (s); for (auto& l : xLp) for (auto& b : l) { b.pass (false, kSplitHz, 0.70710678, s); b.reset(); } for (auto& l : xHp) for (auto& b : l) { b.pass (true, kSplitHz, 0.70710678, s); b.reset(); } for (auto& b : bwLp) { b.pass (false, 250.0, 0.70710678, s); b.reset(); } for (auto& b : bwHp) { b.pass (true, 250.0, 0.70710678, s); b.reset(); } }
-    void reset() { fdn.reset(); fdn2.reset(); std::fill (d2L.begin(), d2L.end(), 0.0f); std::fill (d2R.begin(), d2R.end(), 0.0f); plate.reset(); spring.reset(); amb.reset(); for (auto& r : ramp) r = 1; spread.reset(); spreadH.reset(); for (auto& l : xLp) for (auto& b : l) b.reset(); for (auto& l : xHp) for (auto& b : l) b.reset(); for (auto& b : bwLp) b.reset(); for (auto& b : bwHp) b.reset(); }
+    void reset() { for (auto& c : dEq) for (auto& b : c) b.reset(); fdn.reset(); fdn2.reset(); std::fill (d2L.begin(), d2L.end(), 0.0f); std::fill (d2R.begin(), d2R.end(), 0.0f); plate.reset(); spring.reset(); amb.reset(); for (auto& r : ramp) r = 1; spread.reset(); spreadH.reset(); for (auto& l : xLp) for (auto& b : l) b.reset(); for (auto& l : xHp) for (auto& b : l) b.reset(); for (auto& b : bwLp) b.reset(); for (auto& b : bwHp) b.reset(); }
     double lineLen (int i, bool second = false) const { return second ? fdn2.lineLen (i) : fdn.lineLen (i); }      // (tests)
     void setRealtime (bool r) { spread.realtime = spreadH.realtime = r; if (r) { spread.ensureConv(); spreadH.ensureConv(); } }        // (IR Fit 0.3.2) the flat build-up's designs off the audio thread
     void setGlideLimit (double l) { fdn.glideLim = l; fdn2.glideLim = l; plate.glideLim = l; amb.glideLim = l; }      // (0.2.1)
@@ -1238,6 +1238,10 @@ public:
         // (core 0.2.0, dense & 8) no build-up FIR: its fixed fine spectrum stays in the whole tail (+-3 dB ripple); the in-loop allpasses build the density instead
         const int dn = tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense;
         const double spMs = (dn & 8) ? 0.0 : t.spreadMs;
+        // (core 0.2.1) the dense tail keeps the original's tone: the split build-up's two bands (different noise) add as powers,
+        // a ~3 dB dip around 1.5 kHz the fitted models were made with; the in-loop allpasses take ~1 dB from 250-500 Hz
+        dEqDip = (dn & 8) != 0 && t.spreadMs >= 1.0; dEqLow = (dn & 4) != 0;
+        for (int c = 0; c < 2; ++c) { dEq[c][0].peak (kSplitHz, 1.27, -3.0, sr); dEq[c][1].peak (400.0, 0.8, 1.2, sr); }
         spread.set (spMs, t.shape); if (instant) spread.setInstant();
         spreadH.set (splitOn ? spMs * t.spreadHi : 0.0, t.shape); if (instant) spreadH.setInstant();
         bassW = (float) std::clamp (t.bassWidth, 0.0, 1.0); if (instant || ! configured) bwCur = bassW;
@@ -1305,6 +1309,18 @@ private:
             std::copy (inL0, inL0 + n, sL.begin()); std::copy (inR0, inR0 + n, sR.begin());
             spread.process (sL.data(), sR.data(), n); inL = sL.data(); inR = sR.data();
         }
+        if (dEqDip || dEqLow)
+        {   // (core 0.2.1, dense) the tone correction (see setup)
+            if ((int) sL.size() < n) { sL.resize ((size_t) n); sR.resize ((size_t) n); }
+            if (inL != sL.data()) { std::copy (inL, inL + n, sL.begin()); std::copy (inR, inR + n, sR.begin()); inL = sL.data(); inR = sR.data(); }
+            for (int i = 0; i < n; ++i)
+            {
+                float l = sL[(size_t) i], r = sR[(size_t) i];
+                if (dEqDip) { l = dEq[0][0].run (l); r = dEq[1][0].run (r); }
+                if (dEqLow) { l = dEq[0][1].run (l); r = dEq[1][1].run (r); }
+                sL[(size_t) i] = l; sR[(size_t) i] = r;
+            }
+        }
     }
     void outputStage (float* outL, float* outR, int n)
     {
@@ -1325,6 +1341,7 @@ private:
 public:
 private:
     static constexpr double kSplitHz = 1500.0;
+    BQ dEq[2][2]; bool dEqDip = false, dEqLow = false;      // (core 0.2.1) dense tone correction
     Spreader spread, spreadH; std::vector<float> sL, sR, hL, hR; float bassW = 1, bwCur = 1; BQ bwLp[2], bwHp[2], xLp[2][2], xHp[2][2]; bool splitOn = false;
     void core (const float* inL, const float* inR, float* outL, float* outR, int n)
     {
