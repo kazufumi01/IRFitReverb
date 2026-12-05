@@ -283,7 +283,7 @@ void IRFitProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     pushNow();
     post.setTarget (effectivePost(), true);
     eng->setRateAndBufferSizeDetails (sampleRate, maxBlock);
-    eng->tailDense.store (apvts.getRawParameterValue ("tailQuality")->load() > 0.5f ? (4 | 8 | 16) : 0);   // (1.0.2) before the engine takes its settings
+    eng->tailDense.store (apvts.getRawParameterValue ("tailQuality")->load() > 0.5f ? (4 | 8 | 16 | 32) : 0);   // (1.0.2) before the engine takes its settings
     eng->prepareToPlay (sampleRate, maxBlock);       // (takes every setting at once)
     joinHybrid(); hyb.prepare (sampleRate, maxBlock); pendReady = false; pendSet.reset(); builtSrc = {}; curFilt = {}; doneFilt = {}; wantSrc = {};
     const float m = juce::jlimit (0.0f, 1.0f, raw[12]->load() / 100.0f); dryG = std::min (1.0f, 2 * (1 - m)); wetG = std::min (1.0f, 2 * m);
@@ -301,7 +301,7 @@ void IRFitProcessor::processChunk (float* L, float* R, int n, juce::MidiBuffer& 
     const bool okE = loadedId[0] == wantIdA[0].load(), okT = loadedId[1] == wantIdA[1].load();
     const float bE = okE ? juce::jlimit (0.0f, 1.0f, hRaw[hErBlend]->load() / 100.0f) : 0.0f, bT = okT ? juce::jlimit (0.0f, 1.0f, hRaw[hTailBlend]->load() / 100.0f) : 0.0f;
     const float hp = juce::MathConstants<float>::halfPi, aE = bE > 0 ? std::cos (bE * hp) : 1.0f, aT = bT > 0 ? std::cos (bT * hp) : 1.0f;
-    eng->tailDense.store (apvts.getRawParameterValue ("tailQuality")->load() > 0.5f ? (4 | 8 | 16) : 0, std::memory_order_relaxed);
+    eng->tailDense.store (apvts.getRawParameterValue ("tailQuality")->load() > 0.5f ? (4 | 8 | 16 | 32) : 0, std::memory_order_relaxed);
     eng->extErG.store (aE, std::memory_order_relaxed); eng->extTailG.store (aT, std::memory_order_relaxed);
     float* ch[2] = { L, R }; juce::AudioBuffer<float> b (ch, 2, n);
     eng->processBlock (b, midi);                     // -> the wet signal (the engine at 100 %)

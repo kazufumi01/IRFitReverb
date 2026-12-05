@@ -185,7 +185,8 @@ struct TailSettings
     // Hadamard matrix fold a pass's energy into one line, heard as flutter and L/R correlation); 2: line lengths spread
     // geometrically over 0.30..1.0 of the size and rounded to primes (the even spread shares a common period);
     // 4: a short allpass in every line (echo density grows much faster, the modal peaks blur); 8: no build-up FIR (Spread);
-    // 16: size floor (the longest line >= 30 ms per second of mid reverb time). IR Fit Reverb's "Dense" tail = 4 | 8 | 16.
+    // 16: size floor (the longest line >= 30 ms per second of mid reverb time); 32: the lines' modulations out of step.
+    // IR Fit Reverb's "Dense" tail = 4 | 8 | 16 | 32.
     int dense = 0;
 };
 inline int& tailDenseOverride() { static int v = -1; return v; }   // (tests / lab) >= 0 forces TailSettings::dense
@@ -591,6 +592,15 @@ public:
             if (dense & 2) target[i] = nearPrime (target[i]);
             if (instant || ! configured) cur[i] = target[i];
             rate[i] = (float) (2 * kPi * t.modRate * (0.83 + 0.034 * i) / sr);
+            if (dense & 32)
+            {   // (core 0.2.2) the lines' modulations not in step: rates spread irregularly over 0.5..1.6 x, a second slower sine
+                // at an unrelated rate, and different start phases. The original's close rates start together and swing as one
+                // (a slow vibrato of ~2 cents, heard on low notes)
+                static const float kR1[N] = { 0.53f, 1.47f, 0.79f, 1.21f, 0.61f, 1.59f, 0.97f, 1.33f, 0.71f, 1.11f, 0.89f, 1.41f, 0.57f, 1.03f, 1.27f, 0.83f };
+                static const float kR2[N] = { 0.31f, 0.43f, 0.37f, 0.29f, 0.47f, 0.34f, 0.41f, 0.27f, 0.39f, 0.45f, 0.33f, 0.26f, 0.49f, 0.36f, 0.28f, 0.44f };
+                rate[i] = (float) (2 * kPi * t.modRate * kR1[i] / sr); rate2[i] = (float) (2 * kPi * t.modRate * kR2[i] / sr);
+                if (! configured || ! phasesSet) { ph[i] = (float) (2 * kPi * std::fmod (0.618034 * (i + 1), 1.0)); ph2[i] = (float) (2 * kPi * std::fmod (0.414214 * (i + 3), 1.0)); }
+            }
         }
         // (dense & 4) in-loop allpasses: 0.6..3.4 ms, primes, scaled down for small sizes (at most a sixth of the line)
         for (int i = 0; i < N; ++i)
@@ -631,7 +641,7 @@ public:
         fillTarget = (float) clampd (t.fill, 0, 1); if (instant || ! configured) fillCur = fillTarget;
         freezeIn = t.freeze;
         modFbT = (float) clampd (t.modFb, 0, 1); if (instant || ! configured) modFbC = modFbT;
-        configured = true;
+        configured = true; phasesSet = (dense & 32) != 0;
     }
     // the loop gains glide (a jump in a recursive filter's coefficients clicks): every 16 samples, ~50 ms
     void applyGain (int i, int k)
@@ -687,7 +697,9 @@ public:
             {
                 cur[i] += std::clamp ((target[i] - cur[i]) * glide, -glideLim, glideLim);      // at most 5 % pitch while the size moves (glideLim: the product sets less)
                 ph[i] += rate[i]; if (ph[i] > (float) (2 * kPi)) ph[i] -= (float) (2 * kPi);
-                const double d = cur[i] - fbMean + (modDepth > 0 ? (1.0f - modFbC) * modDepth * (1.0 - fastSin (ph[i] - (float) kPi)) * 0.5 : 0.0);
+                float wave = fastSin (ph[i] - (float) kPi);
+                if (dense & 32) { ph2[i] += rate2[i]; if (ph2[i] > (float) (2 * kPi)) ph2[i] -= (float) (2 * kPi); wave = (0.65f * wave + 0.35f * fastSin (ph2[i] - (float) kPi)) * kWaveG; }
+                const double d = cur[i] - fbMean + (modDepth > 0 ? (1.0f - modFbC) * modDepth * (1.0 - wave) * 0.5 : 0.0);
                 const int di = (int) d; const float fr = (float) (d - di);
                 const auto& b = buf[(size_t) i];
                 // 3rd-order Lagrange: linear interpolation would be a low-pass on every pass round the loop
@@ -769,6 +781,8 @@ public:
     double lineLen (int i) const { return cur[i]; }            // (tests)
 private:
     double cur[N] {}, target[N] {}; float ph[N] {}, rate[N] {}, modDepth = 0, modTarget = 0;
+    float ph2[N] {}, rate2[N] {}; bool phasesSet = false;      // (core 0.2.2, dense & 32)
+    static constexpr float kWaveG = 1.2f;                       // (the two sines' sum has ~0.74 of one sine's RMS: most of the blur is kept)
     std::vector<float> apBuf[2][4]; int apPos[2][4] {}, apLen[2][4] {}; float apG = 0.5f, apTarget = 0.5f;
     static constexpr int kFbMask = 2047; std::array<std::array<float, 2048>, N> fbBuf {}; int fbW = 0;   // (1.2) feedback-path modulation (depth <= 20 ms clamp = 960 samples)
     float modFbT = 0, modFbC = 0, fbMean = 0;

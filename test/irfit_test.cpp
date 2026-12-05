@@ -1136,7 +1136,7 @@ int main (int argc, char** argv)
             auto b = std::make_unique<IRFitProcessor>(); b->loadModel (entry);
             check (a->apvts.getRawParameterValue ("tailQuality")->load() < 0.5f, "entry " + String (entry) + ": Tail defaults to Classic");
             AudioBuffer<float> ca, cb; render (*a, 0.0f, ca); render (*b, 1.0f, cb);
-            check (a->engine().tailDense.load() == 0 && b->engine().tailDense.load() == (4 | 8 | 16), "engine gets the flags");
+            check (a->engine().tailDense.load() == 0 && b->engine().tailDense.load() == (4 | 8 | 16 | 32), "engine gets the flags");
             bool fin = true; for (int c = 0; c < 2; ++c) for (int i = 0; i < cb.getNumSamples(); ++i) fin = fin && std::isfinite (cb.getSample (c, i));
             check (fin && ! b->nonFinite.load(), "Dense output finite");
             const double ea = energy (ca, 0.1, 1.5), eb = energy (cb, 0.1, 1.5), ed = energy (cb, 0.05, 0.06);
