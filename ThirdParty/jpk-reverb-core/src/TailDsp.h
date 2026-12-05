@@ -584,7 +584,7 @@ public:
         // (dense & 16) size floor: the loop's total delay sets the modal density; a short loop with a long decay rings (metallic).
         // the longest line is kept >= 30 ms per second of mid reverb time (2 s -> 60 ms)
         double sizeMs = t.sizeMs;
-        if (dense & 16) { const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]); sizeMs = std::max (sizeMs, std::min (150.0, 30.0 * rtMid)); }
+        if (dense & 16) { const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]); const double fx = (dense & 1024) ? 3.0 : (dense & 512) ? 2.0 : 1.0; sizeMs = std::max (sizeMs, std::min (150.0 * fx, 30.0 * fx * rtMid)); }   // (lab flags 512 / 1024: floor x2 / x3)
         modTarget = (float) (clampd (t.modDepthMs, 0, 20) * sr / 1000.0);
         // (core 0.2.3, dense & 32) a third of the depth: with the size floor and the in-loop allpasses the modes no longer need
         // the modulation to blur them (CREST 2.04-2.09 dB for 0..1 x depth), and the depth heard as a slow pitch swing

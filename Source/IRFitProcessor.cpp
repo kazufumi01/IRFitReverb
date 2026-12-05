@@ -7,8 +7,8 @@ const char* const IRFitProcessor::kMacroIds[] = { "character", "era", "predelay"
 
 static int tailFlags (float v)   // (lab) Tail choice -> rv::TailSettings::dense
 {
-    static const int f[8] = { 0, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64, 4 | 8 | 16 | 32 | 128, 4 | 8 | 16 | 32 | 256, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64 };
-    return f[juce::jlimit (0, 7, (int) (v + 0.5f))];
+    static const int f[11] = { 0, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64, 4 | 8 | 16 | 32 | 128, 4 | 8 | 16 | 32 | 256, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64, 4 | 8 | 16 | 32 | 512, 4 | 8 | 16 | 32 | 1024, 4 | 8 | 16 | 32 | 128 | 1024 };
+    return f[juce::jlimit (0, 10, (int) (v + 0.5f))];
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout IRFitProcessor::layout()
@@ -55,7 +55,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout IRFitProcessor::layout()
     L.add (std::make_unique<AudioParameterBool> (ParameterID { "irLink", 1 }, "IR Follows Knobs", true));
     // 1.0.2: the tail's build. Classic = as before (old sessions and presets keep it); Dense = no metallic ringing or flutter
     // (in-loop allpasses, a loop at least 30 ms per second of reverb time, no build-up FIR; see rv::TailSettings::dense)
-    L.add (std::make_unique<AudioParameterChoice> (ParameterID { "tailQuality", 1 }, "Tail", StringArray { "Classic", "Dense", "Dense lab: mod 0", "Dense lab: mod 1.0", "Dense lab: HF short", "Dense lab: ER off", "Dense lab: Tail off", "Dense lab: mod0 + ER off" }, 0));
+    L.add (std::make_unique<AudioParameterChoice> (ParameterID { "tailQuality", 1 }, "Tail", StringArray { "Classic", "Dense", "Dense lab: mod 0", "Dense lab: mod 1.0", "Dense lab: HF short", "Dense lab: ER off", "Dense lab: Tail off", "Dense lab: mod0 + ER off", "Dense lab: floor x2", "Dense lab: floor x3", "Dense lab: floor x3 + mod 1.0" }, 0));
     return L;
 }
 
