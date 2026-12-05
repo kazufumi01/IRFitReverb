@@ -589,7 +589,7 @@ public:
         // (core 0.2.3, dense & 32) a third of the depth: with the size floor and the in-loop allpasses the modes no longer need
         // the modulation to blur them (CREST 2.04-2.09 dB for 0..1 x depth), and the depth heard as a slow pitch swing
         // (0.98 -> ~0.25 cents at 250 Hz) is what listening marked as wavering
-        if ((tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense) & 32) modTarget *= 0.3f;
+        if (dense & 32) modTarget *= (dense & 128) ? 1.0f : (dense & 64) ? 0.0f : 0.3f;   // (lab flags 64 / 128: depth 0 / 1.0)
         if (! configured) modDepth = modTarget;
         for (int i = 0; i < N; ++i)
         {
@@ -619,7 +619,8 @@ public:
         {
             double tgt[kBands], g[kBands];
             const double loopLen = target[i] + ((dense & 4) ? (double) lapLen[i] : 0.0);
-            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
+            static const double kHfLab[kBands] = { 1, 1, 1, 1, 1, 1, 0.8, 0.65, 0.5, 0.5 };   // (lab flag 256) the highs decay sooner
+            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k] * ((dense & 256) ? kHfLab[k] : 1.0), 0.05, 60) * sr);
             geq.gains (tgt, g);
             geq.refine (tgt, g, 2);
             for (int k = 0; k < kBands; ++k)

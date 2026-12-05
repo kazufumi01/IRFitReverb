@@ -352,7 +352,7 @@ IRFitEditor::IRFitEditor (IRFitProcessor& p) : juce::AudioProcessorEditor (p), p
     addAndMakeVisible (character); addAndMakeVisible (era);
     chA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "character", character);
     erA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "era", era);
-    tailQ.addItemList ({ "Tail: Classic", "Tail: Dense" }, 1);
+    tailQ.addItemList ({ "Tail: Classic", "Tail: Dense", "Tail: Dense lab mod0", "Tail: Dense lab mod1.0", "Tail: Dense lab HF short" }, 1);
     tailQ.setTooltip (juce::String::fromUTF8 ("Classic = 1.0.1 までの響き。Dense = 金属的な鳴り・揺れ（ディレイ感）を抑えた、密で滑らかなテール（残響時間は同じ）。\n"
                                              "Classic = the tail up to 1.0.1. Dense = a smoother, denser tail without metallic ringing or flutter (same reverb time)."));
     addAndMakeVisible (tailQ);
