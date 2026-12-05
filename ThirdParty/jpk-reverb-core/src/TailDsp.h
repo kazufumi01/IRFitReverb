@@ -185,7 +185,7 @@ struct TailSettings
     // Hadamard matrix fold a pass's energy into one line, heard as flutter and L/R correlation); 2: line lengths spread
     // geometrically over 0.30..1.0 of the size and rounded to primes (the even spread shares a common period);
     // 4: a short allpass in every line (echo density grows much faster, the modal peaks blur); 8: no build-up FIR (Spread);
-    // 16: size floor (the longest line >= 30 ms per second of mid reverb time); 32: the lines' modulations out of step.
+    // 16: size floor (the longest line >= 30 ms per second of mid reverb time); 32: the lines' modulations out of step, 0.3 x depth.
     // IR Fit Reverb's "Dense" tail = 4 | 8 | 16 | 32.
     int dense = 0;
 };
@@ -585,7 +585,12 @@ public:
         // the longest line is kept >= 30 ms per second of mid reverb time (2 s -> 60 ms)
         double sizeMs = t.sizeMs;
         if (dense & 16) { const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]); sizeMs = std::max (sizeMs, std::min (150.0, 30.0 * rtMid)); }
-        modTarget = (float) (clampd (t.modDepthMs, 0, 20) * sr / 1000.0); if (! configured) modDepth = modTarget;
+        modTarget = (float) (clampd (t.modDepthMs, 0, 20) * sr / 1000.0);
+        // (core 0.2.3, dense & 32) a third of the depth: with the size floor and the in-loop allpasses the modes no longer need
+        // the modulation to blur them (CREST 2.04-2.09 dB for 0..1 x depth), and the depth heard as a slow pitch swing
+        // (0.98 -> ~0.25 cents at 250 Hz) is what listening marked as wavering
+        if ((tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense) & 32) modTarget *= 0.3f;
+        if (! configured) modDepth = modTarget;
         for (int i = 0; i < N; ++i)
         {
             target[i] = std::round (clampd (sizeMs * ((dense & 2) ? ratioD[i] : ratio[i]) * sr / 1000.0, 8.0, (double) mask - 0.03 * sr - 8));

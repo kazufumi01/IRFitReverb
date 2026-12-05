@@ -1,2 +1,2 @@
-jpk-reverb-core 0.2.2 (467d0a1)
+jpk-reverb-core 0.2.3 (e3c4db7)
 このフォルダは jpk-reverb-core からの同期です。ここで直接編集しないでください。
