@@ -584,12 +584,12 @@ public:
         // (dense & 16) size floor: the loop's total delay sets the modal density; a short loop with a long decay rings (metallic).
         // the longest line is kept >= 30 ms per second of mid reverb time (2 s -> 60 ms)
         double sizeMs = t.sizeMs;
-        if (dense & 16) { const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]); const double fx = (dense & 1024) ? 3.0 : (dense & 512) ? 2.0 : 1.0; sizeMs = std::max (sizeMs, std::min (150.0 * fx, 30.0 * fx * rtMid)); }   // (lab flags 512 / 1024: floor x2 / x3)
+        if (dense & 16) { const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]); sizeMs = std::max (sizeMs, std::min (150.0, 30.0 * rtMid)); }
         modTarget = (float) (clampd (t.modDepthMs, 0, 20) * sr / 1000.0);
         // (core 0.2.3, dense & 32) a third of the depth: with the size floor and the in-loop allpasses the modes no longer need
         // the modulation to blur them (CREST 2.04-2.09 dB for 0..1 x depth), and the depth heard as a slow pitch swing
         // (0.98 -> ~0.25 cents at 250 Hz) is what listening marked as wavering
-        if (dense & 32) modTarget *= (dense & 128) ? 1.0f : (dense & 64) ? 0.0f : 0.3f;   // (lab flags 64 / 128: depth 0 / 1.0)
+        if ((tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense) & 32) modTarget *= 0.3f;
         if (! configured) modDepth = modTarget;
         for (int i = 0; i < N; ++i)
         {
@@ -619,8 +619,7 @@ public:
         {
             double tgt[kBands], g[kBands];
             const double loopLen = target[i] + ((dense & 4) ? (double) lapLen[i] : 0.0);
-            static const double kHfLab[kBands] = { 1, 1, 1, 1, 1, 1, 0.8, 0.65, 0.5, 0.5 };   // (lab flag 256) the highs decay sooner
-            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k] * ((dense & 256) ? kHfLab[k] : 1.0), 0.05, 60) * sr);
+            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
             geq.gains (tgt, g);
             geq.refine (tgt, g, 2);
             for (int k = 0; k < kBands; ++k)
