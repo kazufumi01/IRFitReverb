@@ -7,8 +7,8 @@ const char* const IRFitProcessor::kMacroIds[] = { "character", "era", "predelay"
 
 static int tailFlags (float v)   // (lab) Tail choice -> rv::TailSettings::dense
 {
-    static const int f[5] = { 0, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64, 4 | 8 | 16 | 32 | 128, 4 | 8 | 16 | 32 | 256 };
-    return f[juce::jlimit (0, 4, (int) (v + 0.5f))];
+    static const int f[8] = { 0, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64, 4 | 8 | 16 | 32 | 128, 4 | 8 | 16 | 32 | 256, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32, 4 | 8 | 16 | 32 | 64 };
+    return f[juce::jlimit (0, 7, (int) (v + 0.5f))];
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout IRFitProcessor::layout()
@@ -55,7 +55,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout IRFitProcessor::layout()
     L.add (std::make_unique<AudioParameterBool> (ParameterID { "irLink", 1 }, "IR Follows Knobs", true));
     // 1.0.2: the tail's build. Classic = as before (old sessions and presets keep it); Dense = no metallic ringing or flutter
     // (in-loop allpasses, a loop at least 30 ms per second of reverb time, no build-up FIR; see rv::TailSettings::dense)
-    L.add (std::make_unique<AudioParameterChoice> (ParameterID { "tailQuality", 1 }, "Tail", StringArray { "Classic", "Dense", "Dense lab: mod 0", "Dense lab: mod 1.0", "Dense lab: HF short" }, 0));
+    L.add (std::make_unique<AudioParameterChoice> (ParameterID { "tailQuality", 1 }, "Tail", StringArray { "Classic", "Dense", "Dense lab: mod 0", "Dense lab: mod 1.0", "Dense lab: HF short", "Dense lab: ER off", "Dense lab: Tail off", "Dense lab: mod0 + ER off" }, 0));
     return L;
 }
 
@@ -306,7 +306,8 @@ void IRFitProcessor::processChunk (float* L, float* R, int n, juce::MidiBuffer& 
     if (const auto* ns = hyb.newest()) for (int k = 0; k < 2; ++k) loadedId[(size_t) k] = ns->part[(size_t) k] ? ns->part[(size_t) k]->id : -1;
     const bool okE = loadedId[0] == wantIdA[0].load(), okT = loadedId[1] == wantIdA[1].load();
     const float bE = okE ? juce::jlimit (0.0f, 1.0f, hRaw[hErBlend]->load() / 100.0f) : 0.0f, bT = okT ? juce::jlimit (0.0f, 1.0f, hRaw[hTailBlend]->load() / 100.0f) : 0.0f;
-    const float hp = juce::MathConstants<float>::halfPi, aE = bE > 0 ? std::cos (bE * hp) : 1.0f, aT = bT > 0 ? std::cos (bT * hp) : 1.0f;
+    const float hp = juce::MathConstants<float>::halfPi; float aE = bE > 0 ? std::cos (bE * hp) : 1.0f, aT = bT > 0 ? std::cos (bT * hp) : 1.0f;
+    { const int tq = (int) (apvts.getRawParameterValue ("tailQuality")->load() + 0.5f); if (tq == 5 || tq == 7) aE = 0.0f; if (tq == 6) aT = 0.0f; }   // (lab) ER / tail muted for the blind comparison
     eng->tailDense.store (tailFlags (apvts.getRawParameterValue ("tailQuality")->load()), std::memory_order_relaxed);
     eng->extErG.store (aE, std::memory_order_relaxed); eng->extTailG.store (aT, std::memory_order_relaxed);
     float* ch[2] = { L, R }; juce::AudioBuffer<float> b (ch, 2, n);
