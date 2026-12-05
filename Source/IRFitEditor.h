@@ -92,6 +92,8 @@ private:
     void showMoreMenu();
     void saveAsDialog();
     void chooseIR();
+    void dawSweep();
+    void dawConvert();
     void showLoadMenu();
     void chooseBatchFolder();
     void batchDialog (const juce::File& dir);

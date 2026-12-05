@@ -1062,6 +1062,50 @@ static int hybridCmd (const File& modelXml, const File& irFile)
     return fails;
 }
 
+#include "DawIR.h"
+// (1.0.2) the DAW IR: a synthetic true-stereo reverb run over the sweep file's two sweeps, then recovered by irFromRecording
+static int dawIrTest()
+{
+    using namespace juce;
+    const int n = (int) (3.0 * irfit::daw::kSR), first = 240;
+    Random rnd (42);
+    std::vector<float> h[2][2], lp (65);   // the noise is limited to 16 kHz (the sweep covers 20 Hz - 22 kHz)
+    for (int k = 0; k < 65; ++k) { const double x = k - 32.0, fc = 16000.0 / irfit::daw::kSR; lp[(size_t) k] = (float) ((x == 0 ? 2 * fc : std::sin (2 * MathConstants<double>::pi * fc * x) / (MathConstants<double>::pi * x)) * (0.5 + 0.5 * std::cos (MathConstants<double>::pi * x / 33.0))); }
+    for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b)
+    {
+        std::vector<float> raw ((size_t) n, 0.0f);
+        for (int i = first; i < n; ++i) raw[(size_t) i] = (rnd.nextFloat() * 2.0f - 1.0f) * std::exp (-(float) (i - first) / (float) (0.4 * irfit::daw::kSR)) * (a == b ? 0.5f : 0.3f);
+        auto f = irfit::daw::fftConv (raw, lp);
+        h[a][b].assign (f.begin() + 32, f.begin() + 32 + n);
+    }
+    std::vector<float> sw, inv; irfit::daw::makeEss (sw, inv, std::pow (10.0, -18.0 / 20.0));
+    const int pre = (int) irfit::daw::kPreS * (int) irfit::daw::kSR, seg = irfit::daw::segLen();
+    AudioBuffer<float> rec (2, irfit::daw::neededSamples()); rec.clear();
+    for (int in = 0; in < 2; ++in) for (int oc = 0; oc < 2; ++oc)
+    {
+        const auto y = irfit::daw::fftConv (sw, h[in][oc]);
+        for (size_t i = 0; i < y.size() && pre + in * seg + (int) i < rec.getNumSamples(); ++i) rec.addSample (oc, pre + in * seg + (int) i, y[i]);
+    }
+    const auto recF = File::getSpecialLocation (File::tempDirectory).getChildFile ("dawir_rec.wav"), irF = File::getSpecialLocation (File::tempDirectory).getChildFile ("dawir_ir.wav");
+    { recF.deleteFile(); std::unique_ptr<OutputStream> os (recF.createOutputStream()); WavAudioFormat wav;
+      auto w = wav.createWriterFor (os, AudioFormatWriterOptions().withSampleRate (48000).withNumChannels (2).withBitsPerSample (32).withSampleFormat (AudioFormatWriterOptions::SampleFormat::floatingPoint));
+      if (w == nullptr) return 1; w->writeFromAudioSampleBuffer (rec, 0, rec.getNumSamples()); }
+    String sum; const auto err = irfit::daw::irFromRecording (recF, irF, &sum);
+    if (err.isNotEmpty()) { std::cout << "FAIL " << err << std::endl; return 1; }
+    AudioFormatManager fm; fm.registerBasicFormats(); std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (irF));
+    AudioBuffer<float> o (2, n); r->read (&o, 0, n, 0, true, true);
+    double worst = 1.0;
+    for (int c = 0; c < 2; ++c)
+    {
+        double sxy = 0, sxx = 0, syy = 0;
+        for (int i = first; i < n; ++i) { const double e = h[0][c][(size_t) i] + h[1][c][(size_t) i], g = o.getSample (c, i); sxy += e * g; sxx += e * e; syy += g * g; }
+        worst = std::min (worst, sxy / std::sqrt (sxx * syy + 1e-30));
+    }
+    std::cout << "dawir: correlation " << worst << "  (" << sum << ")" << std::endl;
+    std::cout << (worst > 0.999 ? "dawir OK" : "dawir FAIL") << std::endl;
+    return worst > 0.999 ? 0 : 1;
+}
+
 int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI init;
@@ -1153,6 +1197,7 @@ int main (int argc, char** argv)
         std::cout << (fails ? "FAILED " : "ALL OK ") << fails << std::endl;
         return fails ? 1 : 0;
     }
+    if (mode == "dawir") return dawIrTest();
     if (mode == "cancel") return cancelCmd (File (argv[2]));
     if (mode == "shot") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return shotCmd (f2); }
     if (mode == "prep") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return prepCmd (f2); }

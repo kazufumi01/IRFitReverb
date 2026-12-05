@@ -1,4 +1,5 @@
 #include "IRFitEditor.h"
+#include "DawIR.h"
 
 namespace
 {
@@ -531,11 +532,44 @@ void IRFitEditor::showLoadMenu()
     m.addItem (1, "Convert an IR...", ! b && ! one);
     m.addItem (2, "Convert a folder of IRs (batch)...", ! b && ! one);
     if (b) { m.addSeparator(); m.addItem (3, "Stop the batch (done ones stay; run it again to go on)"); }
+    m.addSeparator();
+    m.addItem (4, "DAW reverb (Ableton Reverb ...): save the sweep file...");
+    m.addItem (5, "DAW reverb: convert the exported recording...", ! b && ! one);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&loadBtn), [this] (int r)
     {
         if (r == 1) chooseIR();
         else if (r == 2) chooseBatchFolder();
         else if (r == 3) proc.cancelBatch();
+        else if (r == 4) dawSweep();
+        else if (r == 5) dawConvert();
+    });
+}
+// (1.0.2) the IR of a DAW-bundled reverb, from inside the DAW: 1 save the sweep file, put it at the start of a track (48 kHz project),
+// insert the reverb (Mix 100 %), export that track (48 kHz, 32-bit float); 2 convert the exported file
+void IRFitEditor::dawSweep()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Save the sweep file", juce::File::getSpecialLocation (juce::File::userDesktopDirectory).getChildFile ("IRFit_sweep_48k.wav"), "*.wav");
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting, [this] (const juce::FileChooser& fc)
+    {
+        auto f = fc.getResult(); if (f == juce::File()) return;
+        if (! f.hasFileExtension ("wav")) f = f.withFileExtension ("wav");
+        const auto err = irfit::daw::writeSweep (f);
+        status.setText (err.isEmpty() ? "Sweep saved (" + f.getFileName() + "). In the DAW: put it at 1.1.1 of a track in a 48 kHz project, insert the reverb (Mix 100 %, no other effects), export that track (48 kHz, 32-bit float, 30 s or more), then \"convert the exported recording\"."
+                                      : "Cannot save: " + err, juce::dontSendNotification);
+        reportUntil = juce::Time::getMillisecondCounterHiRes() + 20000;
+    });
+}
+void IRFitEditor::dawConvert()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Choose the file exported from the DAW", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this] (const juce::FileChooser& fc)
+    {
+        const auto f = fc.getResult(); if (! f.existsAsFile()) return;
+        const auto ir = f.getParentDirectory().getChildFile (f.getFileNameWithoutExtension() + "_IR.wav");
+        juce::String sum; const auto err = irfit::daw::irFromRecording (f, ir, &sum);
+        if (err.isNotEmpty()) { status.setText ("Cannot make the IR: " + err, juce::dontSendNotification); reportUntil = juce::Time::getMillisecondCounterHiRes() + 12000; return; }
+        status.setText ("IR made (" + ir.getFileName() + ", " + sum + "). Converting...", juce::dontSendNotification);
+        startConversion (ir);
     });
 }
 void IRFitEditor::chooseBatchFolder()
