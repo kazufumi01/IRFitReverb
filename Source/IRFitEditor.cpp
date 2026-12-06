@@ -358,6 +358,11 @@ IRFitEditor::IRFitEditor (IRFitProcessor& p) : juce::AudioProcessorEditor (p), p
                                              "Classic = the tail up to 1.0.1. Dense = a smoother, denser tail without metallic ringing or flutter (same reverb time)."));
     addAndMakeVisible (tailQ);
     tqA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "tailQuality", tailQ);
+    cpuBox.addItemList ({ "CPU: Full", "CPU: Light", "CPU: Eco" }, 1);
+    cpuBox.setTooltip (juce::String::fromUTF8 ("Full = 最高精度（2スロープ・16ライン・10バンド吸収）。Light = 単一FDN＋3バンド吸収で負荷を約半減。Eco = 8ライン＋ER間引きで超軽量。\n"
+                                               "Full = full quality (dual-slope, 16-line, 10-band). Light = single FDN + 3-band absorption (~half CPU). Eco = 8-line + capped ER taps (lowest CPU)."));
+    addAndMakeVisible (cpuBox);
+    cpuA = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "cpuMode", cpuBox);
     // the preset bar
     nameBtn.getProperties().set ("comboLook", true);
     nameBtn.setTooltip ("Presets: factory (by character) and yours (by folder). IR conversions are saved in \"Converted\".");
@@ -762,7 +767,8 @@ void IRFitEditor::resized()
     loadBtn.setBounds (getWidth() - 122, 14, 110, 26);
     character.setBounds (82, 56, 106, 22); era.setBounds (224, 56, 148, 22);
     tailQ.setBounds (382, 56, 118, 22);
-    status.setBounds (508, 56, getWidth() - 508 - 104, 22);
+    cpuBox.setBounds (506, 56, 102, 22);
+    status.setBounds (616, 56, getWidth() - 616 - 104, 22);
     advBtn.setBounds (getWidth() - 98, 56, 88, 22);
     tail.setBounds (10, 86, getWidth() - 20, 172); advPanel.setBounds (tail.getBounds());
     { auto r = tail.getBounds().reduced (40, 30); overlay.setBounds (r); cancelBtn.setBounds (r.getRight() - 96, r.getY() + 12, 80, 24); }

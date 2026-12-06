@@ -102,13 +102,14 @@ public:
         sr = fs; { int sz = 1; while (sz < (int) (0.6 * fs) + 64) sz <<= 1; tapBuf.assign ((size_t) sz, 0.0f); tapMask = sz - 1; tapW = 0; } for (auto& b : fineL) b.reset(); for (auto& b : fineR) b.reset(); for (auto& b : sideB) b.reset();
         cur = tgt; for (int k = 0; k < kFineBands; ++k) { setFine (fineL[(size_t) k], k, cur.fine[(size_t) k], sr); fineR[(size_t) k] = fineL[(size_t) k]; fineR[(size_t) k].reset(); }
         for (int k = 0; k < kSideBands; ++k) setSide (sideB[(size_t) k], k, cur.side[(size_t) k], sr);
-        updateActive();
+        gliding = false; updateActive();
     }
     void setTarget (const PostSettings& s, bool instant = false)
     {
         tgt = s;
         if (instant) { cur = s; for (int k = 0; k < kFineBands; ++k) { setFine (fineL[(size_t) k], k, cur.fine[(size_t) k], sr); copyCoef (fineR[(size_t) k], fineL[(size_t) k]); }
-                       for (int k = 0; k < kSideBands; ++k) setSide (sideB[(size_t) k], k, cur.side[(size_t) k], sr); }
+                       for (int k = 0; k < kSideBands; ++k) setSide (sideB[(size_t) k], k, cur.side[(size_t) k], sr); gliding = false; }
+        else gliding = true;
         updateActive();
     }
     void reset() { for (auto& b : fineL) b.reset(); for (auto& b : fineR) b.reset(); for (auto& b : sideB) b.reset(); std::fill (tapBuf.begin(), tapBuf.end(), 0.0f); }
@@ -161,8 +162,8 @@ public:
         for (int i0 = 0; i0 < n; i0 += 32)
         {
             const int m = std::min (32, n - i0);
-            glide (m);
-            float* l = L + i0; float* r = R + i0;
+            if (gliding) glide (m);
+            float* __restrict__ l = L + i0; float* __restrict__ r = R + i0;
             if (sideOn)
                 for (int i = 0; i < m; ++i)
                 {
@@ -175,7 +176,14 @@ public:
                 {
                     if (! bandOn[(size_t) k]) continue;
                     auto& bl = fineL[(size_t) k]; auto& br = fineR[(size_t) k];
-                    for (int i = 0; i < m; ++i) { l[i] = bl.run (l[i]); r[i] = br.run (r[i]); }
+                    const float b0 = bl.b0, b1 = bl.b1, b2 = bl.b2, a1 = bl.a1, a2 = bl.a2;
+                    float z1L = bl.z1, z2L = bl.z2, z1R = br.z1, z2R = br.z2;
+                    for (int i = 0; i < m; ++i)
+                    {
+                        const float xL = l[i], yL = b0 * xL + z1L; z1L = b1 * xL - a1 * yL + z2L; z2L = b2 * xL - a2 * yL; l[i] = yL;
+                        const float xR = r[i], yR = b0 * xR + z1R; z1R = b1 * xR - a1 * yR + z2R; z2R = b2 * xR - a2 * yR; r[i] = yR;
+                    }
+                    bl.z1 = z1L; bl.z2 = z2L; br.z1 = z1R; br.z2 = z2R;
                 }
         }
     }
@@ -213,12 +221,12 @@ private:
             c = std::abs (t - c) < 0.003f ? t : c + k * (t - c); any = true;
             setSide (sideB[(size_t) j], j, c, sr);
         }
-        if (any) updateActive();
+        if (any) updateActive(); else gliding = false;
     }
     double sr = 48000;
     PostSettings tgt, cur;
     std::vector<float> tapBuf; int tapMask = 0, tapW = 0; float tShift = 0, tSize = 1, tGain = 1, curShift = 0, curSize = 1, curGain = 1;
     std::array<rv::BQ, kFineBands> fineL, fineR; std::array<rv::BQ, kSideBands> sideB;
-    std::array<bool, kFineBands> bandOn {}; bool fineOn = false, sideOn = false, active = false;
+    std::array<bool, kFineBands> bandOn {}; bool fineOn = false, sideOn = false, active = false, gliding = false;
 };
 }

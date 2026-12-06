@@ -7,6 +7,11 @@ static const char* const kTapIds[] = { "src", "erRoomSel", "rbW", "rbD", "rbH", 
                                        "first", "length", "taps", "growth", "energy", "decay", "damp", "vari", "predelay", "size", "width", "irMode", "darken", "irSplit", "irFill", "roomEarly" };
 static const char* const kIrOpts[] = { "irWin", "irAuto", "irThr", "irWet" };
 static constexpr int kNumTapIds = (int) (sizeof (kTapIds) / sizeof (kTapIds[0]));
+static const char* const kRevIds[] = { "tEdW", "tDecay", "tSize", "tDiff", "tModD", "tModR", "tFreeze", "rtMode", "tEng", "tRoom", "tSrc", "roomW", "roomD", "roomH", "wall", "floor", "shape", "splay", "backAbs", "rbW", "rbD", "rbH", "rbWall", "rbFloor", "rbShape", "rbSplay", "rbBackAbs", "clutter", "rbClutter", "tRoomSel", "tBody", "aGrav", "aFb", "tSpread", "tShape", "tBassW", "tFill", "tSpreadHi", "tEdr", "tEd1", "tEd2", "tEd3", "tEd4", "tEd5", "tEdr", "tEd1", "tEd2", "tEd3", "tEd4", "tEd5",
+    "rtF1", "rtF2", "rtF3", "rtF4", "rtF5", "rtM1", "rtM2", "rtM3", "rtM4", "rtM5", "rtQ1", "rtQ2", "rtQ3", "rtQ4", "rtQ5", "mbN", "mbX1", "mbX2", "mbX3", "mbX4", "mbM1", "mbM2", "mbM3", "mbM4", "mbM5",
+    "iLC", "iHC", "iLCs", "iHCs", "iTilt", "eqOn", "eqHP", "eqLP",
+    "eqF1", "eqG1", "eqQ1", "eqF2", "eqG2", "eqQ2", "eqF3", "eqG3", "eqQ3", "eqF4", "eqG4", "eqQ4", "eqF5", "eqG5", "eqQ5", "eqF6", "eqG6", "eqQ6", "eqB1", "eqB2", "eqB3", "eqB4", "eqB5", "eqB6" };
+static constexpr int kNumRevIds = (int) (sizeof (kRevIds) / sizeof (kRevIds[0]));
 
 ERProcessor::ERProcessor()
     : AudioProcessor (BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
@@ -15,6 +20,17 @@ ERProcessor::ERProcessor()
 {
     scratch.reserve (1400);
     lastSnap.fill (-1e9f);
+    for (int i = 0; i < kNumTapIds; ++i) tapRaw[(size_t) i] = apvts.getRawParameterValue (kTapIds[i]);
+    for (int i = 0; i < kNumRevIds; ++i) revRaw[(size_t) i] = apvts.getRawParameterValue (kRevIds[i]);
+    const char* fIn[5] = { "iLC", "iHC", "iTilt", "iLCs", "iHCs" };
+    for (int i = 0; i < 5; ++i) filtInRaw[i] = apvts.getRawParameterValue (fIn[i]);
+    eqOnRaw = apvts.getRawParameterValue ("eqOn"); eqHPRaw = apvts.getRawParameterValue ("eqHP"); eqLPRaw = apvts.getRawParameterValue ("eqLP");
+    for (int i = 0; i < 6; ++i)
+    {
+        const juce::String k (i + 1);
+        eqFRaw[i] = apvts.getRawParameterValue ("eqF" + k); eqBRaw[i] = apvts.getRawParameterValue ("eqB" + k);
+        eqGRaw[i] = apvts.getRawParameterValue ("eqG" + k); eqQRaw[i] = apvts.getRawParameterValue ("eqQ" + k);
+    }
     startTimerHz (10);
 }
 
@@ -30,7 +46,8 @@ bool ERProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 void ERProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     sr = sampleRate; maxBlock = std::max (1, samplesPerBlock);
-    engine.prepare (sr); post.prepare (sr); tail.prepare (sr); tailCol.prepare (sr); tailFlt.prepare (sr); tailFlt.set (tailFilterSettings()); tailFlt.reset();
+    engine.prepare (sr); lastCpuMode = cpuMode.load (std::memory_order_relaxed); engine.setMaxTaps (lastCpuMode >= 2 ? 24 : 0);
+    post.prepare (sr); tail.prepare (sr); tailCol.prepare (sr); tailFlt.prepare (sr); tailFlt.set (tailFilterSettings()); tailFlt.reset();
     conv.prepare ({ sr, (juce::uint32) maxBlock, 2 });
     wet.setSize (2, maxBlock); gPre.assign ((size_t) maxBlock, 1.0f); gPost.assign ((size_t) maxBlock, 1.0f); monoBuf.setSize (1, maxBlock); pdBuf.setSize (2, maxBlock); tailBuf.setSize (2, maxBlock);
     inBuf.setSize (2, maxBlock); fBuf.setSize (2, maxBlock); tIn.setSize (2, maxBlock); tOut.setSize (2, maxBlock); snapBuf.assign ((size_t) maxBlock + 16, 1.0f);
@@ -252,8 +269,9 @@ rv::TailSettings ERProcessor::tailSettings (double) const
     t.gravity = value ("aGrav") / 100.0; t.feedback = value ("aFb") / 100.0;
     t.flatSpread = flatBuildUp;
     t.dense = tailDense.load (std::memory_order_relaxed);
+    t.cpuMode = cpuMode.load (std::memory_order_relaxed);
     t.spreadMs = value ("tSpread"); t.shape = value ("tShape") / 100.0; t.bassWidth = value ("tBassW") / 100.0; t.fill = value ("tFill") / 100.0; t.spreadHi = value ("tSpreadHi") / 100.0;
-    if (tailDual())
+    if (t.cpuMode == 0 && tailDual())
     {   // (0.10.3) connected rooms: two slopes. Fast and slow reverb times per band from the coupled-room model, each with the edited curve as a trim
         const auto R = tailRoomP(); const int sr0 = er::coupledRoomOf (R, R.sx, R.sy), lr = er::coupledRoomOf (R, R.lx, R.ly);
         double ms1 = 0, ms2 = 0; er::coupledSizesMs (R, ms1, ms2);
@@ -267,7 +285,7 @@ rv::TailSettings ERProcessor::tailSettings (double) const
         if (c.sameRoom) { t.gain1 = std::sqrt (c.wa); t.gain2 = std::sqrt (c.wb); t.delay2Ms = 0; }
         else { t.gain1 = 0; t.gain2 = std::sqrt (c.peak); t.delay2Ms = juce::jlimit (0.0, 200.0, 0.6 * c.peakMs); }
     }
-    if (tailEdt())
+    if (t.cpuMode == 0 && tailEdt())
     {   // (1.1) initial decay: per band, a fast and a slow slope that give the wanted T30 and EDT; fixed 80 / 20 energy split
         for (int k = 0; k < rv::kBands; ++k)
         {
@@ -302,15 +320,12 @@ void ERProcessor::setMasterEQ (rv::MasterEQ& e, double fs) const
 // the reverb's own parameters changed? (compared once per block; the FDN takes them at control rate)
 void ERProcessor::updateReverb (bool force)
 {
-    static const char* const ids[] = { "tEdW", "tDecay", "tSize", "tDiff", "tModD", "tModR", "tFreeze", "rtMode", "tEng", "tRoom", "tSrc", "roomW", "roomD", "roomH", "wall", "floor", "shape", "splay", "backAbs", "rbW", "rbD", "rbH", "rbWall", "rbFloor", "rbShape", "rbSplay", "rbBackAbs", "clutter", "rbClutter", "tRoomSel", "tBody", "aGrav", "aFb", "tSpread", "tShape", "tBassW", "tFill", "tSpreadHi", "tEdr", "tEd1", "tEd2", "tEd3", "tEd4", "tEd5", "tEdr", "tEd1", "tEd2", "tEd3", "tEd4", "tEd5",
-        "rtF1", "rtF2", "rtF3", "rtF4", "rtF5", "rtM1", "rtM2", "rtM3", "rtM4", "rtM5", "rtQ1", "rtQ2", "rtQ3", "rtQ4", "rtQ5", "mbN", "mbX1", "mbX2", "mbX3", "mbX4", "mbM1", "mbM2", "mbM3", "mbM4", "mbM5",
-        "iLC", "iHC", "iLCs", "iHCs", "iTilt", "eqOn", "eqHP", "eqLP",
-        "eqF1", "eqG1", "eqQ1", "eqF2", "eqG2", "eqQ2", "eqF3", "eqG3", "eqQ3", "eqF4", "eqG4", "eqQ4", "eqF5", "eqG5", "eqQ5", "eqF6", "eqG6", "eqQ6", "eqB1", "eqB2", "eqB3", "eqB4", "eqB5", "eqB6" };
-    constexpr int nT = 69, nF = 5, nAll = (int) (sizeof (ids) / sizeof (ids[0])); static_assert (nAll <= 128, "revSnap");
+    constexpr int nT = 69, nF = 5, nAll = kNumRevIds; static_assert (nAll <= 128, "revSnap");
     bool chT = force, chF = force, chE = force;
+    const bool useRaw = tlOverride == nullptr;
     for (int i = 0; i < nAll; ++i)
     {
-        const float v = value (ids[i]);
+        const float v = useRaw ? revRaw[(size_t) i]->load (std::memory_order_relaxed) : value (kRevIds[i]);
         if (v != revSnap[(size_t) i]) { revSnap[(size_t) i] = v; if (i < nT) chT = true; else if (i < nT + nF) chF = true; else chE = true; }
     }
     const bool modCh = std::abs (decayMod / decayModApplied - 1) > 0.01 || std::abs (trebleMod / trebleModApplied - 1) > 0.01;
@@ -332,13 +347,25 @@ void ERProcessor::updateReverb (bool force)
         fdn.setup (t, force); decayModApplied = decayMod; trebleModApplied = trebleMod;
     }
     // the filters' targets (they glide in 32-sample steps inside processBlock: a jump in a filter's coefficients clicks)
+    if (chF || chE || force || ! filtInit)
     {
+        auto rdR = [&] (std::atomic<float>* p, const char* id) { return useRaw ? p->load (std::memory_order_relaxed) : value (id); };
         int n = 0;
-        for (auto* id : { "iLC", "iHC", "iTilt" }) filtTgt[(size_t) n++] = value (id);
-        const bool eqOn = value ("eqOn") > 0.5f;
-        filtTgt[(size_t) n++] = eqOn ? value ("eqHP") : 20.0f; filtTgt[(size_t) n++] = eqOn ? value ("eqLP") : 20000.0f;
-        for (int i = 1; i <= 6; ++i) { const juce::String k (i); filtTgt[(size_t) n++] = value (("eqF" + k).toRawUTF8()); filtTgt[(size_t) n++] = value (("eqB" + k).toRawUTF8()) > 0.5f && eqOn ? value (("eqG" + k).toRawUTF8()) : 0.0f; filtTgt[(size_t) n++] = value (("eqQ" + k).toRawUTF8()); }
-        filtSlopes[0] = (int) value ("iLCs"); filtSlopes[1] = (int) value ("iHCs");
+        filtTgt[(size_t) n++] = rdR (filtInRaw[0], "iLC");
+        filtTgt[(size_t) n++] = rdR (filtInRaw[1], "iHC");
+        filtTgt[(size_t) n++] = rdR (filtInRaw[2], "iTilt");
+        const bool eqOn = rdR (eqOnRaw, "eqOn") > 0.5f;
+        filtTgt[(size_t) n++] = eqOn ? rdR (eqHPRaw, "eqHP") : 20.0f;
+        filtTgt[(size_t) n++] = eqOn ? rdR (eqLPRaw, "eqLP") : 20000.0f;
+        for (int i = 0; i < 6; ++i)
+        {
+            const float f = useRaw ? eqFRaw[i]->load (std::memory_order_relaxed) : value (("eqF" + juce::String (i + 1)).toRawUTF8());
+            const bool b = (useRaw ? eqBRaw[i]->load (std::memory_order_relaxed) : value (("eqB" + juce::String (i + 1)).toRawUTF8())) > 0.5f;
+            const float g = b && eqOn ? (useRaw ? eqGRaw[i]->load (std::memory_order_relaxed) : value (("eqG" + juce::String (i + 1)).toRawUTF8())) : 0.0f;
+            const float q = useRaw ? eqQRaw[i]->load (std::memory_order_relaxed) : value (("eqQ" + juce::String (i + 1)).toRawUTF8());
+            filtTgt[(size_t) n++] = f; filtTgt[(size_t) n++] = g; filtTgt[(size_t) n++] = q;
+        }
+        filtSlopes[0] = (int) rdR (filtInRaw[3], "iLCs"); filtSlopes[1] = (int) rdR (filtInRaw[4], "iHCs");
         if (force || ! filtInit) { filtCur = filtTgt; filtInit = true; glideFilters (0, true, true); glideFilters (0, false, true); }
         else if (chF) glideFilters (0, true, true);         // a slope change applies at once
     }
@@ -764,14 +791,16 @@ void ERProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuff
     {
         // tap-relevant parameters changed? (rate-limited, one cross-fade at a time)
         bool changed = false;
-        for (int i = 0; i < kNumTapIds; ++i) { const float v = value (kTapIds[i]); if (v != lastSnap[(size_t) i]) { lastSnap[(size_t) i] = v; changed = true; } }
+        const bool useRaw = tlOverride == nullptr;
+        for (int i = 0; i < kNumTapIds; ++i) { const float v = useRaw ? tapRaw[(size_t) i]->load (std::memory_order_relaxed) : value (kTapIds[i]); if (v != lastSnap[(size_t) i]) { lastSnap[(size_t) i] = v; changed = true; } }
         if (const int v = irTapsVersion.load(); v != seenIrVersion) { seenIrVersion = v; changed = true; }
+        if (const int cm = cpuMode.load (std::memory_order_relaxed); cm != lastCpuMode) { lastCpuMode = cm; engine.setMaxTaps (cm >= 2 ? 24 : 0); changed = true; }
         if (changed) pendingRebuild = true;
         sinceRebuild += n;
         if (pendingRebuild && sinceRebuild >= (int) (sr * 0.015) && ! engine.busy()) { rebuildTaps (false); eCur = curConv ? convE.load() : tapEnergyDb (shaped); }
         curS = settings(); curConv = srcNow == 2 && irmNow == 1; curPreMs = value ("predelay"); curSrc = srcNow; curIrMode = irmNow;
         post.set (curS); engine.setWander (curS.wander);
-        tail.setup (curS.tailRT, curS.sizeScale);
+        if (curS.tail) tail.setup (curS.tailRT, curS.sizeScale);
     }
     {   // the dry key (ducking, gate, envelope) and the modulation sources, once per block
         auto* k = keyBuf.getWritePointer (0); const auto* iL = buffer.getReadPointer (0); const auto* iR = buffer.getReadPointer (1);
@@ -815,7 +844,7 @@ void ERProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuff
         const double want2 = juce::jlimit (0.0, (double) len - 4, (pre + X) * sr / 1000.0);
         // (0.8.1) a preset / the tail's type or source changed: the tail fades out (6 ms), every glide jumps to the new settings, and it fades back in
         {
-            const int key = (int) value ("tEng") + 8 * tsrc + 64 * (value ("tRoom") > 0.5f ? 1 : 0) + 128 * (int) value ("tBody") + 512 * (int) value ("tIrSel") + 1024 * (tailDual() ? 1 : 0) + 2048 * (tailEdt() ? 1 : 0) + 4096 * (tailDense.load (std::memory_order_relaxed) != 0 ? 1 : 0);
+            const int key = (int) value ("tEng") + 8 * tsrc + 64 * (value ("tRoom") > 0.5f ? 1 : 0) + 128 * (int) value ("tBody") + 512 * (int) value ("tIrSel") + 1024 * (tailDual() ? 1 : 0) + 2048 * (tailEdt() ? 1 : 0) + 4096 * (tailDense.load (std::memory_order_relaxed) != 0 ? 1 : 0) + 8192 * cpuMode.load (std::memory_order_relaxed);
             if (key != lastTailKey) { if (lastTailKey >= 0) snapReq = true; lastTailKey = key; }
             if (snapReq.exchange (false) && snapState == 0 && snapEnabled) snapState = 1;
             if (snapState == 1 && snapG <= 0.0f)

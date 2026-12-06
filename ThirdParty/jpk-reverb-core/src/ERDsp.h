@@ -4,6 +4,11 @@
 // Copyright (c) 2026 Johan Plus Kei. All rights reserved.
 #include "ERCore.h"
 #include <juce_dsp/juce_dsp.h>
+#if defined(__SSE2__)
+  #include <emmintrin.h>
+#elif defined(__ARM_NEON)
+  #include <arm_neon.h>
+#endif
 
 namespace er
 {
@@ -117,34 +122,41 @@ public:
         const double bwT = std::min (s.bwKHz * 1000.0, 0.45 * sr);
         if (bwCur < 0) { bwCur = bwT; bw1.lp (bwCur, sr, 0.54); bw2.lp (bwCur, sr, 1.31); }
         const float bwTg = useBw ? 1.0f : 0.0f, bwK = (float) (1.0 / (0.015 * sr));
+        if (useBw && bwG <= 0.0f) { bw1.reset(); bw2.reset(); }
+        const bool runBw = useBw || bwG > 0.0f;
         const float wm = (float) s.width;
+        const bool doDiff = d > 0.0005f;
+        const bool doConvW = s.convWidth && std::abs (wm - 1.0f) > 1e-3f;
         for (int i = 0; i < n; ++i)
         {
-            if ((i & 15) == 0 && std::abs (bwT / bwCur - 1.0) > 1e-4) { bwCur *= std::pow (bwT / bwCur, 0.06); bw1.lp (bwCur, sr, 0.54); bw2.lp (bwCur, sr, 1.31); }
-            bwG += std::clamp (bwTg - bwG, -bwK, bwK);
+            if (runBw)
+            {
+                if ((i & 15) == 0 && std::abs (bwT / bwCur - 1.0) > 1e-4) { bwCur *= std::pow (bwT / bwCur, 0.06); bw1.lp (bwCur, sr, 0.54); bw2.lp (bwCur, sr, 1.31); }
+                bwG += std::clamp (bwTg - bwG, -bwK, bwK);
+            }
             float x[2] = { L[i], R[i] };
             for (int c = 0; c < 2; ++c)
             {
                 float v = x[c];
-                if (d > 0.0005f)
+                if (doDiff)
                 {
                     float y = v;
                     for (int k = 0; k < 4; ++k)
                     {
-                        auto& buf = ap[(size_t) (c * 4 + k)]; int& p = apPos[c][k]; const int len = apLen[c][k];
-                        const float dl = buf[(size_t) p];
+                        float* buf = ap[(size_t) (c * 4 + k)].data(); int& p = apPos[c][k]; const int len = apLen[c][k];
+                        const float dl = buf[p];
                         const float in = y + g * dl; y = dl - g * in;
-                        buf[(size_t) p] = in; if (++p >= len) p = 0;
+                        buf[p] = in; if (++p >= len) p = 0;
                     }
-                    v = (1 - d) * v + d * y;
+                    v = (1.0f - d) * v + d * y;
                 }
-                { const float y = bw2.run (bw1.run (v, c), c); v += bwG * (y - v); }
+                if (runBw) { const float y = bw2.run (bw1.run (v, c), c); v += bwG * (y - v); }
                 if (useBits) v = std::floor (v * q + 0.5f) / q;
                 if (useLc) for (int k = 0; k < nLc; ++k) v = lc[(size_t) k].run (v, c);
                 if (useHc) for (int k = 0; k < nHc; ++k) v = hc[(size_t) k].run (v, c);
                 x[c] = v;
             }
-            if (s.convWidth && std::abs (wm - 1.0f) > 1e-3f) { const float m = 0.5f * (x[0] + x[1]), sd = 0.5f * (x[0] - x[1]) * wm; x[0] = m + sd; x[1] = m - sd; }
+            if (doConvW) { const float m = 0.5f * (x[0] + x[1]), sd = 0.5f * (x[0] - x[1]) * wm; x[0] = m + sd; x[1] = m - sd; }
             lvl += 0.002f * (tgt - lvl);
             L[i] = x[0] * lvl; R[i] = x[1] * lvl;
         }
@@ -172,6 +184,8 @@ public:
         if (fc < 0) { fc = f; b1.lp (fc, sr, 0.54); b2.lp (fc, sr, 1.31); }
         const bool useBw = bwKHz < 19.9, useBits = bits < 23.5;
         const float tgt = on && (useBw || useBits) ? 1.0f : 0.0f, k = (float) (1.0 / (0.015 * sr));
+        if (tgt <= 0.0f && g <= 0.0f) return;
+        if (tgt > 0.0f && g <= 0.0f) { b1.reset(); b2.reset(); }
         const float q = (float) std::pow (2.0, bits - 1 - kBitsHeadroom);
         for (int i = 0; i < n; ++i)
         {
@@ -257,17 +271,39 @@ public:
     }
     void reset() { std::fill (line.begin(), line.end(), 0.0f); for (auto& t : cur) t.zL = t.zR = 0; nOld = 0; fade = 0; }
     bool busy() const { return fade > 0; }
+    void setMaxTaps (int m) { maxTaps = m; }
     // new taps (times include predelay and size). Returns false when the previous fade is still running.
     bool setTaps (const TapSet& ts, bool instant = false)
     {
         if (fade > 0 && ! instant) return false;
         old = cur; nOld = instant ? 0 : nCur;
-        nCur = ts.n;
-        for (int i = 0; i < ts.n; ++i)
+        int idx[kMaxTaps];
+        int cnt = ts.n;
+        float gainScale = 1.0f;
+        for (int i = 0; i < cnt; ++i) idx[i] = i;
+        if (maxTaps > 0 && cnt > maxTaps)
+        {   // Eco mode: keep the strongest maxTaps reflections by energy, scaled to preserve total ER energy
+            double e[kMaxTaps], eTot = 0.0;
+            for (int i = 0; i < cnt; ++i)
+            {
+                const auto& s = ts.t[(size_t) i];
+                const double a = fcToA (s.fc, sr);
+                e[i] = ((double) s.gL * s.gL + (double) s.gR * s.gR) * (1.0 - a) / (1.0 + a);
+                eTot += e[i];
+            }
+            std::nth_element (idx, idx + maxTaps, idx + cnt, [&] (int a, int b) { return e[a] > e[b]; });
+            cnt = maxTaps;
+            std::sort (idx, idx + cnt);
+            double eKept = 0.0;
+            for (int i = 0; i < cnt; ++i) eKept += e[idx[i]];
+            if (eKept > 1e-12) gainScale = (float) std::sqrt (eTot / eKept);
+        }
+        nCur = cnt;
+        for (int i = 0; i < cnt; ++i)
         {
-            auto& d = cur[(size_t) i]; const auto& s = ts.t[(size_t) i];
+            auto& d = cur[(size_t) i]; const auto& s = ts.t[(size_t) idx[i]];
             d.dL = (float) (s.tL * sr / 1000.0); d.dR = (float) (s.tR * sr / 1000.0);
-            d.gL = s.gL; d.gR = s.gR; d.a = (float) fcToA (s.fc, sr);
+            d.gL = s.gL * gainScale; d.gR = s.gR * gainScale; d.a = (float) fcToA (s.fc, sr);
             d.iL = (int) std::max (0.0f, d.dL); d.fL = std::max (0.0f, d.dL) - (float) d.iL; d.iR = (int) std::max (0.0f, d.dR); d.fR = std::max (0.0f, d.dR) - (float) d.iR;
             d.zL = i < nOld ? old[(size_t) i].zL : 0; d.zR = i < nOld ? old[(size_t) i].zR : 0;
         }
@@ -279,6 +315,113 @@ public:
     void process (const float* in, float* outL, float* outR, int n, float* pdOut = nullptr, float pdSamples = 0)
     {
         const float depth = wander * (float) (0.0009 * sr);          // up to ±0.9 ms
+        if (depth <= 0.0f && fade == 0)
+        {   // fast path: no Wander, no tap cross-fade -> write block first, then outer loop over taps (sequential reads, register state)
+            const int w0 = w, msk = mask;
+            float* __restrict__ L = line.data();
+            for (int i = 0; i < n; ++i)
+            {
+                L[w] = in[i];
+                if (pdOut != nullptr) pdOut[i] = rd (pdSamples);
+                w = (w + 1) & msk;
+            }
+            float* __restrict__ oL = outL; float* __restrict__ oR = outR;
+            int t = 0;
+#if defined(__SSE2__)
+            for (; t + 4 <= nCur; t += 4)
+            {
+                auto& p0 = cur[(size_t) (t + 0)]; auto& p1 = cur[(size_t) (t + 1)];
+                auto& p2 = cur[(size_t) (t + 2)]; auto& p3 = cur[(size_t) (t + 3)];
+                const __m128 a  = _mm_setr_ps (p0.a,  p1.a,  p2.a,  p3.a);
+                const __m128 fL = _mm_setr_ps (p0.fL, p1.fL, p2.fL, p3.fL);
+                const __m128 fR = _mm_setr_ps (p0.fR, p1.fR, p2.fR, p3.fR);
+                const __m128 gL = _mm_setr_ps (p0.gL, p1.gL, p2.gL, p3.gL);
+                const __m128 gR = _mm_setr_ps (p0.gR, p1.gR, p2.gR, p3.gR);
+                __m128 zL = _mm_setr_ps (p0.zL, p1.zL, p2.zL, p3.zL);
+                __m128 zR = _mm_setr_ps (p0.zR, p1.zR, p2.zR, p3.zR);
+                int aL0 = (w0 - p0.iL) & msk, aL1 = (w0 - p1.iL) & msk, aL2 = (w0 - p2.iL) & msk, aL3 = (w0 - p3.iL) & msk;
+                int aR0 = (w0 - p0.iR) & msk, aR1 = (w0 - p1.iR) & msk, aR2 = (w0 - p2.iR) & msk, aR3 = (w0 - p3.iR) & msk;
+                for (int i = 0; i < n; ++i)
+                {
+                    const __m128 l0 = _mm_setr_ps (L[aL0], L[aL1], L[aL2], L[aL3]);
+                    const __m128 l1 = _mm_setr_ps (L[(aL0 - 1) & msk], L[(aL1 - 1) & msk], L[(aL2 - 1) & msk], L[(aL3 - 1) & msk]);
+                    const __m128 xl = _mm_add_ps (l0, _mm_mul_ps (fL, _mm_sub_ps (l1, l0)));
+                    zL = _mm_add_ps (xl, _mm_mul_ps (a, _mm_sub_ps (zL, xl)));
+                    const __m128 sL = _mm_mul_ps (zL, gL);
+                    const __m128 tL = _mm_add_ps (sL, _mm_movehl_ps (sL, sL));
+                    oL[i] += _mm_cvtss_f32 (_mm_add_ss (tL, _mm_shuffle_ps (tL, tL, 1)));
+
+                    const __m128 r0 = _mm_setr_ps (L[aR0], L[aR1], L[aR2], L[aR3]);
+                    const __m128 r1 = _mm_setr_ps (L[(aR0 - 1) & msk], L[(aR1 - 1) & msk], L[(aR2 - 1) & msk], L[(aR3 - 1) & msk]);
+                    const __m128 xr = _mm_add_ps (r0, _mm_mul_ps (fR, _mm_sub_ps (r1, r0)));
+                    zR = _mm_add_ps (xr, _mm_mul_ps (a, _mm_sub_ps (zR, xr)));
+                    const __m128 sR = _mm_mul_ps (zR, gR);
+                    const __m128 tR = _mm_add_ps (sR, _mm_movehl_ps (sR, sR));
+                    oR[i] += _mm_cvtss_f32 (_mm_add_ss (tR, _mm_shuffle_ps (tR, tR, 1)));
+
+                    aL0 = (aL0 + 1) & msk; aL1 = (aL1 + 1) & msk; aL2 = (aL2 + 1) & msk; aL3 = (aL3 + 1) & msk;
+                    aR0 = (aR0 + 1) & msk; aR1 = (aR1 + 1) & msk; aR2 = (aR2 + 1) & msk; aR3 = (aR3 + 1) & msk;
+                }
+                alignas (16) float ozL[4], ozR[4]; _mm_store_ps (ozL, zL); _mm_store_ps (ozR, zR);
+                p0.zL = ozL[0]; p1.zL = ozL[1]; p2.zL = ozL[2]; p3.zL = ozL[3];
+                p0.zR = ozR[0]; p1.zR = ozR[1]; p2.zR = ozR[2]; p3.zR = ozR[3];
+            }
+#elif defined(__ARM_NEON)
+            for (; t + 4 <= nCur; t += 4)
+            {
+                auto& p0 = cur[(size_t) (t + 0)]; auto& p1 = cur[(size_t) (t + 1)];
+                auto& p2 = cur[(size_t) (t + 2)]; auto& p3 = cur[(size_t) (t + 3)];
+                const float va[4]  = { p0.a,  p1.a,  p2.a,  p3.a  }, vfL[4] = { p0.fL, p1.fL, p2.fL, p3.fL };
+                const float vfR[4] = { p0.fR, p1.fR, p2.fR, p3.fR }, vgL[4] = { p0.gL, p1.gL, p2.gL, p3.gL };
+                const float vgR[4] = { p0.gR, p1.gR, p2.gR, p3.gR };
+                float vzL[4] = { p0.zL, p1.zL, p2.zL, p3.zL }, vzR[4] = { p0.zR, p1.zR, p2.zR, p3.zR };
+                const float32x4_t a = vld1q_f32 (va), fL = vld1q_f32 (vfL), fR = vld1q_f32 (vfR), gL = vld1q_f32 (vgL), gR = vld1q_f32 (vgR);
+                float32x4_t zL = vld1q_f32 (vzL), zR = vld1q_f32 (vzR);
+                int aL0 = (w0 - p0.iL) & msk, aL1 = (w0 - p1.iL) & msk, aL2 = (w0 - p2.iL) & msk, aL3 = (w0 - p3.iL) & msk;
+                int aR0 = (w0 - p0.iR) & msk, aR1 = (w0 - p1.iR) & msk, aR2 = (w0 - p2.iR) & msk, aR3 = (w0 - p3.iR) & msk;
+                for (int i = 0; i < n; ++i)
+                {
+                    const float vl0[4] = { L[aL0], L[aL1], L[aL2], L[aL3] };
+                    const float vl1[4] = { L[(aL0 - 1) & msk], L[(aL1 - 1) & msk], L[(aL2 - 1) & msk], L[(aL3 - 1) & msk] };
+                    const float32x4_t l0 = vld1q_f32 (vl0), l1 = vld1q_f32 (vl1);
+                    const float32x4_t xl = vmlaq_f32 (l0, fL, vsubq_f32 (l1, l0));
+                    zL = vmlaq_f32 (xl, a, vsubq_f32 (zL, xl));
+                    oL[i] += vaddvq_f32 (vmulq_f32 (zL, gL));
+
+                    const float vr0[4] = { L[aR0], L[aR1], L[aR2], L[aR3] };
+                    const float vr1[4] = { L[(aR0 - 1) & msk], L[(aR1 - 1) & msk], L[(aR2 - 1) & msk], L[(aR3 - 1) & msk] };
+                    const float32x4_t r0 = vld1q_f32 (vr0), r1 = vld1q_f32 (vr1);
+                    const float32x4_t xr = vmlaq_f32 (r0, fR, vsubq_f32 (r1, r0));
+                    zR = vmlaq_f32 (xr, a, vsubq_f32 (zR, xr));
+                    oR[i] += vaddvq_f32 (vmulq_f32 (zR, gR));
+
+                    aL0 = (aL0 + 1) & msk; aL1 = (aL1 + 1) & msk; aL2 = (aL2 + 1) & msk; aL3 = (aL3 + 1) & msk;
+                    aR0 = (aR0 + 1) & msk; aR1 = (aR1 + 1) & msk; aR2 = (aR2 + 1) & msk; aR3 = (aR3 + 1) & msk;
+                }
+                vst1q_f32 (vzL, zL); vst1q_f32 (vzR, zR);
+                p0.zL = vzL[0]; p1.zL = vzL[1]; p2.zL = vzL[2]; p3.zL = vzL[3];
+                p0.zR = vzR[0]; p1.zR = vzR[1]; p2.zR = vzR[2]; p3.zR = vzR[3];
+            }
+#endif
+            for (; t < nCur; ++t)
+            {
+                auto& p = cur[(size_t) t];
+                const float a = p.a, gL = p.gL, gR = p.gR, fL = p.fL, fR = p.fR;
+                float zL = p.zL, zR = p.zR;
+                int aL = (w0 - p.iL) & msk, aR = (w0 - p.iR) & msk;
+                for (int i = 0; i < n; ++i)
+                {
+                    const float l0 = L[aL], r0 = L[aR];
+                    const float xl = l0 + fL * (L[(aL - 1) & msk] - l0);
+                    const float xr = r0 + fR * (L[(aR - 1) & msk] - r0);
+                    zL = xl + a * (zL - xl); zR = xr + a * (zR - xr);
+                    oL[i] += zL * gL; oR[i] += zR * gR;
+                    aL = (aL + 1) & msk; aR = (aR + 1) & msk;
+                }
+                p.zL = zL; p.zR = zR;
+            }
+            return;
+        }
         const float inc = (float) (2 * kPi * 0.31 / sr);
         for (int i = 0; i < n; ++i)
         {
@@ -340,7 +483,7 @@ private:
         }
     }
     double sr = 48000; std::vector<float> line; int mask = 0, w = 0;
-    std::array<Live, kMaxTaps> cur, old; int nCur = 0, nOld = 0, fade = 0, fadeLen = 960;
+    std::array<Live, kMaxTaps> cur, old; int nCur = 0, nOld = 0, fade = 0, fadeLen = 960, maxTaps = 0;
     float wander = 0, ph[4] { 0, 1.7f, 3.1f, 4.6f };
 };
 

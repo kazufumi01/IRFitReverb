@@ -59,6 +59,8 @@ public:
     std::atomic<double> tailGlideLim { 0.05 };
     double debugDelay (int k) const { return k == 0 ? tdCur : fdn.lineLen (15, k == 2); }      // (tests: samples)                 // (IR Fit Reverb 0.2.1) the largest pitch shift while the tail's delays move
     std::atomic<int> tailDense { 0 };                   // (IR Fit 1.0.2) rv::TailSettings::dense, set by the product each block (0 = the original tail)
+    std::atomic<int> cpuMode { 0 };                     // (IR Fit 1.0.2) 0 = Full, 1 = Light, 2 = Eco
+    int lastCpuMode = 0;
     std::atomic<bool> snapReq { false }; int snapState = 0, lastTailKey = -1; float snapG = 1.0f; bool snapOn = false, snapEnabled = true; std::vector<float> snapBuf;     // (0.8.1) no morph on loads
     struct KeepLocked { explicit KeepLocked (ERProcessor&); ~KeepLocked(); ERProcessor& p; std::vector<std::pair<juce::String, float>> v; };
     void applyPreset (int index);
@@ -264,7 +266,11 @@ private:
     er::Settings tailFilterSettings() const; er::TailFDN tail;
     void colorTail (double fs, std::vector<float>& L, std::vector<float>& R) const;
     rv::Fdn fdn; rv::InputFilter inF; rv::MasterEQ meq; rv::Fdn previewFdn; bool previewFdnReady = false;
-    std::vector<float> tdBuf[2]; int tdW = 0; double tdCur = 0; std::array<float, 128> revSnap {}; std::array<float, 64> filtCur {}, filtTgt {}; int filtSlopes[2] {}; bool filtInit = false;
+    std::vector<float> tdBuf[2]; int tdW = 0; double tdCur = 0; std::array<float, 128> revSnap {};
+    std::array<std::atomic<float>*, 128> revRaw {}; std::array<std::atomic<float>*, 64> tapRaw {};
+    std::atomic<float>* filtInRaw[5] {}; std::atomic<float>* eqOnRaw = nullptr; std::atomic<float>* eqHPRaw = nullptr; std::atomic<float>* eqLPRaw = nullptr;
+    std::atomic<float>* eqFRaw[6] {}; std::atomic<float>* eqBRaw[6] {}; std::atomic<float>* eqGRaw[6] {}; std::atomic<float>* eqQRaw[6] {};
+    std::array<float, 64> filtCur {}, filtTgt {}; int filtSlopes[2] {}; bool filtInit = false;
     void glideFilters (int n, bool inFilter, bool force); float erOnG = 1, tailG = 1, outW = 1;
     mutable std::mutex measMutex; rv::Measure meas; std::thread measWorker; double measHash = 0, measSeen = -1; int measStable = 0; std::atomic<bool> measCancel { false };
     juce::dsp::Convolution conv { juce::dsp::Convolution::Latency { 0 } };

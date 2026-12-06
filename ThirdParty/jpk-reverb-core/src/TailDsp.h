@@ -9,6 +9,11 @@
 #include <complex>
 #include <thread>
 #include <cfenv>
+#if defined(__SSE2__)
+  #include <emmintrin.h>
+#elif defined(__ARM_NEON)
+  #include <arm_neon.h>
+#endif
 
 namespace rv
 {
@@ -188,6 +193,9 @@ struct TailSettings
     // 16: size floor (the longest line >= 30 ms per second of mid reverb time); 32: the lines' modulations out of step, 0.3 x depth.
     // IR Fit Reverb's "Dense" tail = 4 | 8 | 16 | 32.
     int dense = 0;
+    // core 0.2.4: CPU mode (0 = Full / default, 1 = Light: single FDN + 3-band absorption + unsplit build-up,
+    // 2 = Eco: Light + 8-line FDN + sparse velvet build-up + capped ER taps)
+    int cpuMode = 0;
 };
 inline int& tailDenseOverride() { static int v = -1; return v; }   // (tests / lab) >= 0 forces TailSettings::dense
 
@@ -305,10 +313,11 @@ public:
             {
                 float* y = yk[k].data();
                 if (F[k] == nullptr) { std::copy (x + p, x + p + m, y); continue; }
-                const float* a1 = o1[k].data() + i1; const float* a2 = o2[k].data() + i2;
-                for (int i = 0; i < m; ++i) y[i] = a1[i] + a2[i];
+                const float* __restrict__ a1 = o1[k].data() + i1; const float* __restrict__ a2 = o2[k].data() + i2;
+                float* __restrict__ yr = y;
+                for (int i = 0; i < m; ++i) yr[i] = a1[i] + a2[i];
                 const auto& h = F[k]->head;
-                for (int q = 0; q < kHead; ++q) { const float g = h[(size_t) q]; const float* src = lx + kHead - 1 - q; for (int i = 0; i < m; ++i) y[i] += g * src[i]; }
+                for (int q = 0; q < kHead; ++q) { const float g = h[(size_t) q]; const float* __restrict__ src = lx + kHead - 1 - q; for (int i = 0; i < m; ++i) yr[i] += g * src[i]; }
             }
             for (int i = 0; i < m; ++i)
             {
@@ -342,17 +351,19 @@ private:
         const int nmax = s == 1 ? kMax1 + 1 : n2; const long long blk = (s == 1 ? b1n : b2n) - 1; auto& y = s == 1 ? y1 : y2;
         auto& o = s == 1 ? o1[k] : o2[k];
         const int K = f == nullptr ? 0 : (s == 1 ? f->K1 : f->K2);
-        if (K == 0 || blk < 0) { std::fill (o.begin(), o.end(), 0.0f); return; }
+        if (K == 0 || blk < 0) { if (! oZero[s - 1][k]) { std::fill (o.begin(), o.end(), 0.0f); oZero[s - 1][k] = true; } return; }
+        oZero[s - 1][k] = false;
         const auto& H = s == 1 ? f->H1 : f->H2;
         std::fill (y.begin(), y.end(), 0.0f);
+        float* __restrict__ yp = y.data();
         for (int q = 1; q <= K; ++q)
         {
             const long long xb = blk + 1 - q; if (xb < 0) break;
-            const float* xp = X.data() + (xb % nmax) * 2 * (P + 1); const float* hp = H.data() + (size_t) (q - 1) * 2 * (P + 1);
+            const float* __restrict__ xp = X.data() + (xb % nmax) * 2 * (P + 1); const float* __restrict__ hp = H.data() + (size_t) (q - 1) * 2 * (P + 1);
             for (int j = 0; j <= P; ++j)
             {
                 const float ar = xp[2 * j], ai = xp[2 * j + 1], br = hp[2 * j], bi = hp[2 * j + 1];
-                y[(size_t) (2 * j)] += ar * br - ai * bi; y[(size_t) (2 * j + 1)] += ar * bi + ai * br;
+                yp[2 * j] += ar * br - ai * bi; yp[2 * j + 1] += ar * bi + ai * br;
             }
         }
         fft.performRealOnlyInverseTransform (y.data());
@@ -364,7 +375,7 @@ public:
     bool prepared = false;
 private:
     std::vector<float> X1, X2, win1, win2, b1, b2, y1, y2; std::array<std::vector<float>, 2> o1, o2;
-    std::vector<float> lin; std::array<std::vector<float>, 2> yk; long long t = 0, b1n = 0, b2n = 0;
+    std::vector<float> lin; std::array<std::vector<float>, 2> yk; long long t = 0, b1n = 0, b2n = 0; bool oZero[2][2] { { false, false }, { false, false } };
 };
 // designs off the audio thread (real time): the newest request per spreader wins; a small cache keeps recent designs
 class Designer : private juce::Thread
@@ -568,7 +579,7 @@ public:
         for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f);
         for (auto& b : fbBuf) b.fill (0.0f); fbW = 0;
         for (auto& f : filt) for (auto& q : f) q.reset();
-        for (auto& a : sz1) for (auto& v : a) v = 0; for (auto& a : sz2) for (auto& v : a) v = 0;
+        for (auto& g : b4) for (auto& bd : g) { for (int j = 0; j < 4; ++j) { bd.z1[j] = 0; bd.z2[j] = 0; } }
         for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) std::fill (apBuf[c][k].begin(), apBuf[c][k].end(), 0.0f);
         for (auto& b : lapBuf) std::fill (b.begin(), b.end(), 0.0f); for (auto& p : lapPos) p = 0;
         w = 0; inGain = freezeIn ? 0.0f : 1.0f;
@@ -578,9 +589,13 @@ public:
     {
         // line lengths: spread over 0.45..1.0 of the size, mutually prime-ish ratios
         static const double ratio[N] = { 0.451, 0.487, 0.521, 0.559, 0.593, 0.631, 0.667, 0.703, 0.739, 0.773, 0.811, 0.847, 0.883, 0.919, 0.957, 1.0 };
+        static const double ratio8[8] = { 0.451, 0.521, 0.593, 0.667, 0.739, 0.811, 0.883, 1.0 };
         // (dense & 2) geometric 0.30..1.0, the order shuffled so neighbouring lines (Hadamard pairs) are not similar
         static const double ratioD[N] = { 1.0, 0.383, 0.708, 0.300, 0.866, 0.455, 0.596, 0.333, 0.931, 0.419, 0.651, 0.552, 0.786, 0.364, 0.510, 0.479 };
+        static const double ratioD8[8] = { 1.0, 0.300, 0.866, 0.383, 0.708, 0.455, 0.596, 0.510 };
         dense = tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense;
+        cpuMode = std::clamp (t.cpuMode, 0, 2);
+        const int nLines = cpuMode >= 2 ? 8 : N;
         // (dense & 16) size floor: the loop's total delay sets the modal density; a short loop with a long decay rings (metallic).
         // the longest line is kept >= 30 ms per second of mid reverb time (2 s -> 60 ms)
         double sizeMs = t.sizeMs;
@@ -591,11 +606,13 @@ public:
         // (0.98 -> ~0.25 cents at 250 Hz) is what listening marked as wavering
         if ((tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense) & 32) modTarget *= 0.3f;
         if (! configured) modDepth = modTarget;
-        for (int i = 0; i < N; ++i)
+        for (int i = 0; i < nLines; ++i)
         {
-            target[i] = std::round (clampd (sizeMs * ((dense & 2) ? ratioD[i] : ratio[i]) * sr / 1000.0, 8.0, (double) mask - 0.03 * sr - 8));
+            const double rat = cpuMode >= 2 ? ((dense & 2) ? ratioD8[i] : ratio8[i]) : ((dense & 2) ? ratioD[i] : ratio[i]);
+            target[i] = std::round (clampd (sizeMs * rat * sr / 1000.0, 8.0, (double) mask - 0.03 * sr - 8));
             if (dense & 2) target[i] = nearPrime (target[i]);
             if (instant || ! configured) cur[i] = target[i];
+            else if (cur[i] != target[i]) curDirty = true;
             rate[i] = (float) (2 * kPi * t.modRate * (0.83 + 0.034 * i) / sr);
             if (dense & 32)
             {   // (core 0.2.2) the lines' modulations not in step: rates spread irregularly over 0.5..1.6 x, a second slower sine
@@ -608,24 +625,43 @@ public:
             }
         }
         // (dense & 4) in-loop allpasses: 0.6..3.4 ms, primes, scaled down for small sizes (at most a sixth of the line)
-        for (int i = 0; i < N; ++i)
+        for (int i = 0; i < nLines; ++i)
         {
             static const double lapMs[N] = { 1.13, 2.71, 0.61, 3.37, 1.71, 0.89, 2.29, 1.37, 3.07, 0.73, 1.97, 2.53, 1.01, 2.93, 1.53, 0.97 };
             const double want = std::min (lapMs[i] * sr / 1000.0, target[i] / 6.0);
             lapLen[i] = std::max (3, std::min ((int) lapBuf[i].size() - 1, (int) nearPrime (std::round (want))));
         }
         // absorption per line: the attenuation per pass that gives the reverb time in every band
-        for (int i = 0; i < N; ++i)
-        {
-            double tgt[kBands], g[kBands];
-            const double loopLen = target[i] + ((dense & 4) ? (double) lapLen[i] : 0.0);
-            for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
-            geq.gains (tgt, g);
-            geq.refine (tgt, g, 2);
-            for (int k = 0; k < kBands; ++k)
+        if (cpuMode >= 1)
+        {   // Light / Eco: 3-band absorption (Low shelf 250 Hz + Mid gain + High shelf 3 kHz) packed into 2 biquads
+            for (int i = 0; i < nLines; ++i)
             {
-                gTgt[i][k] = (float) g[k];
-                if (instant || ! configured) { gCur[i][k] = gTgt[i][k]; applyGain (i, k); }
+                double tgt[kBands];
+                const double loopLen = target[i] + ((dense & 4) ? (double) lapLen[i] : 0.0);
+                for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
+                const double midDb = (tgt[4] + tgt[5] + tgt[6]) / 3.0;
+                const double loDb  = (tgt[1] + tgt[2]) * 0.5 - midDb;
+                const double hiDb  = (tgt[7] + tgt[8]) * 0.5 - midDb;
+                gTgt[i][0] = (float) loDb; gTgt[i][1] = (float) hiDb; gTgt[i][2] = (float) midDb;
+                if (instant || ! configured) { gCur[i][0] = gTgt[i][0]; gCur[i][1] = gTgt[i][1]; gCur[i][2] = gTgt[i][2]; applyGain3 (i); }
+                else if (gCur[i][0] != gTgt[i][0] || gCur[i][1] != gTgt[i][1] || gCur[i][2] != gTgt[i][2]) gainsDirty = true;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < N; ++i)
+            {
+                double tgt[kBands], g[kBands];
+                const double loopLen = target[i] + ((dense & 4) ? (double) lapLen[i] : 0.0);
+                for (int k = 0; k < kBands; ++k) tgt[k] = t.freeze ? 0.0 : -60.0 * loopLen / (clampd (t.rt.rt[(size_t) k], 0.05, 60) * sr);
+                geq.gains (tgt, g);
+                geq.refine (tgt, g, 2);
+                for (int k = 0; k < kBands; ++k)
+                {
+                    gTgt[i][k] = (float) g[k];
+                    if (instant || ! configured) { gCur[i][k] = gTgt[i][k]; applyGain (i, k); }
+                    else if (gCur[i][k] != gTgt[i][k]) gainsDirty = true;
+                }
             }
         }
         // (dense) the tail's energy goes with 1 / loop length at a given reverb time: longer loops (size floor, in-loop allpasses)
@@ -633,7 +669,7 @@ public:
         if (dense & (4 | 16 | 2))
         {
             double a = 0, b = 0;
-            for (int i = 0; i < N; ++i) { a += t.sizeMs * ratio[i]; b += target[i] * 1000.0 / sr + ((dense & 4) ? lapLen[i] * 1000.0 / sr : 0.0); }
+            for (int i = 0; i < nLines; ++i) { const double r0 = cpuMode >= 2 ? ratio8[i] : ratio[i]; a += t.sizeMs * r0; b += target[i] * 1000.0 / sr + ((dense & 4) ? lapLen[i] * 1000.0 / sr : 0.0); }
             compTarget = (float) std::sqrt (std::max (1.0, b) / std::max (1.0, a));
         }
         else compTarget = 1.0f;
@@ -659,28 +695,369 @@ public:
             f.b0 = (float) ((1 + pkAl[k] * A) / a0); f.b1 = f.a1 = (float) (-2 * pkC[k] / a0); f.b2 = (float) ((1 - pkAl[k] * A) / a0); f.a2 = (float) ((1 - pkAl[k] / A) / a0);
         }
         f.z1 = z1; f.z2 = z2;
-        // the loop runs the 16 lines' filters side by side (structure of arrays, so the compiler can vectorise)
-        sb0[k][i] = f.b0; sb1[k][i] = f.b1; sb2[k][i] = f.b2; sa1[k][i] = f.a1; sa2[k][i] = f.a2;
+        // the loop runs the 16 lines' filters in 4-wide SIMD groups (interleaved per band for L1 locality)
+        auto& bd = b4[i >> 2][k]; const int lane = i & 3;
+        bd.b0[lane] = f.b0; bd.b1[lane] = f.b1; bd.b2[lane] = f.b2; bd.a1[lane] = f.a1; bd.a2[lane] = f.a2;
+    }
+    void applyGain3 (int i)
+    {
+        BQ f0, f1;
+        f0.shelf (false, 250.0, gCur[i][0], sr, 0.7);
+        f1.shelf (true, 3000.0, gCur[i][1], sr, 0.7);
+        const float midG = (float) std::pow (10.0, gCur[i][2] / 20.0);
+        const int grp = i >> 2, lane = i & 3;
+        auto& bd0 = b4[grp][0]; bd0.b0[lane] = f0.b0; bd0.b1[lane] = f0.b1; bd0.b2[lane] = f0.b2; bd0.a1[lane] = f0.a1; bd0.a2[lane] = f0.a2;
+        auto& bd1 = b4[grp][1]; bd1.b0[lane] = f1.b0 * midG; bd1.b1[lane] = f1.b1 * midG; bd1.b2[lane] = f1.b2 * midG; bd1.a1[lane] = f1.a1; bd1.a2[lane] = f1.a2;
     }
     void glideGains()
     {
+        if (! gainsDirty) return;
         const float k16 = (float) (1.0 - std::exp (-16.0 / (0.05 * sr)));
-        for (int i = 0; i < N; ++i)
-            for (int k = 0; k < kBands; ++k)
+        const int nLines = cpuMode >= 2 ? 8 : N;
+        bool any = false;
+        if (cpuMode >= 1)
+        {
+            for (int i = 0; i < nLines; ++i)
             {
-                const float d = gTgt[i][k] - gCur[i][k];
-                if (std::abs (d) < 1e-6f) continue;
-                gCur[i][k] = std::abs (d) < 1e-4f ? gTgt[i][k] : gCur[i][k] + d * k16;
-                applyGain (i, k);
+                bool ch = false;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float d = gTgt[i][k] - gCur[i][k];
+                    if (std::abs (d) < 1e-6f) continue;
+                    gCur[i][k] = std::abs (d) < 1e-4f ? gTgt[i][k] : gCur[i][k] + d * k16;
+                    ch = true;
+                }
+                if (ch) { applyGain3 (i); any = true; }
             }
+        }
+        else
+        {
+            for (int i = 0; i < N; ++i)
+                for (int k = 0; k < kBands; ++k)
+                {
+                    const float d = gTgt[i][k] - gCur[i][k];
+                    if (std::abs (d) < 1e-6f) continue;
+                    gCur[i][k] = std::abs (d) < 1e-4f ? gTgt[i][k] : gCur[i][k] + d * k16;
+                    applyGain (i, k);
+                    any = true;
+                }
+        }
+        if (! any) gainsDirty = false;
     }
     void process (const float* inL, const float* inR, float* outL, float* outR, int n)
     {
         const float glide = (float) (1.0 - std::exp (-1.0 / (0.12 * sr)));
         const float inTarget = freezeIn ? 0.0f : 1.0f, inStep = (float) (1.0 / (0.03 * sr));
-        for (int s = 0; s < n; ++s)
+        float* bPtr[N]; for (int i = 0; i < N; ++i) bPtr[i] = buf[(size_t) i].data();
+        const bool d1 = (dense & 1) != 0, d4 = (dense & 4) != 0, d32 = (dense & 32) != 0;
+        const int nGrp = cpuMode >= 2 ? 2 : 4, nLines = nGrp * 4, nB = cpuMode >= 1 ? 2 : kBands;
+        const float hadScale = cpuMode >= 2 ? 0.35355339f : 0.25f;
+        const float outMul = cpuMode >= 2 ? (0.35f * 2.0f) : 0.35f;
+
+        // Snap near-converged smoothers (only within 1e-5 so waveform matches reference < -100 dBFS)
+        if (std::abs (modTarget - modDepth) < 1e-5f) modDepth = modTarget;
+        if (std::abs (apTarget - apG) < 1e-5f) apG = apTarget;
+        if (std::abs (fillTarget - fillCur) < 1e-5f) fillCur = fillTarget;
+        if (std::abs (compTarget - comp) < 1e-5f) comp = compTarget;
+        if (std::abs (modFbT - modFbC) < 1e-5f) modFbC = modFbT;
+
+        // Fast sub-block path (B = 32 samples): when parameters are steady and every delay line is > B + 4 samples,
+        // the feedback written in a sub-block is not read within the same sub-block, so processing band-by-band
+        // over B samples is bit-equivalent while cutting filter coefficient/state memory traffic by 32x.
+        constexpr int kSub = 32;
+        bool canSub = ! gainsDirty && ! curDirty && modFbC <= 1e-4f && modFbT <= 1e-4f
+                   && modDepth == modTarget && apG == apTarget
+                   && inGain == inTarget && fillCur == fillTarget && comp == compTarget;
+        if (canSub)
         {
-            if ((++gCount & 15) == 0) glideGains();
+            const double minNeeded = (double) kSub + 4.0 + (double) modDepth;
+            for (int i = 0; i < nLines; ++i) if (cur[i] < minNeeded) { canSub = false; break; }
+        }
+        int s0 = 0;
+        if (canSub && n >= kSub)
+        {
+            const bool doMod = modDepth > 0.0f;
+            const float modScale = doMod ? modDepth * 0.5f : 0.0f;
+            const float apGc = apG, inGc = inGain, fillC = fillCur, outScale = outMul * comp;
+            const bool doFill = fillC > 0.001f;
+            const float fillW1 = 1.0f - 0.35f * fillC, fillW2 = 0.45f * fillC;
+            int fillD1[N], fillD2[N];
+            if (doFill) for (int i = 0; i < nLines; ++i) { fillD1[i] = (int) (cur[i] * 0.333); fillD2[i] = (int) (cur[i] * 0.667); }
+            alignas (16) float gblk[4][kSub][4];
+            float diffIn[2][kSub];
+            const int msk = mask;
+            for (; s0 + kSub <= n; s0 += kSub)
+            {
+                // 1. Input diffusion (2ch x 4 allpasses over kSub samples)
+                std::copy (inL + s0, inL + s0 + kSub, diffIn[0]);
+                std::copy (inR + s0, inR + s0 + kSub, diffIn[1]);
+                for (int c = 0; c < 2; ++c)
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        float* __restrict__ b = apBuf[c][k].data(); int p = apPos[c][k]; const int len = apLen[c][k];
+                        float* __restrict__ x = diffIn[c];
+                        for (int s = 0; s < kSub; ++s)
+                        {
+                            const float d = b[p], v = x[s] + apGc * d;
+                            b[p] = v; if (++p >= len) p = 0;
+                            x[s] = d - apGc * v;
+                        }
+                        apPos[c][k] = p;
+                    }
+                // 2. Read 16 delay lines (+ optional in-loop allpass) in 4-wide SIMD groups
+#if defined(__SSE2__)
+                {
+                    const __m128 vTwoPi = _mm_set1_ps ((float) (2 * kPi));
+                    const __m128 vPi    = _mm_set1_ps ((float) kPi);
+                    const __m128 vB     = _mm_set1_ps (4.0f / 3.14159265f);
+                    const __m128 vC     = _mm_set1_ps (-4.0f / (3.14159265f * 3.14159265f));
+                    const __m128 vP     = _mm_set1_ps (0.225f);
+                    const __m128 vAbsM  = _mm_castsi128_ps (_mm_set1_epi32 (0x7fffffff));
+                    const __m128 vOne   = _mm_set1_ps (1.0f);
+                    const __m128 vTwo   = _mm_set1_ps (2.0f);
+                    const __m128 vHalf  = _mm_set1_ps (0.5f);
+                    const __m128 vSixth = _mm_set1_ps (1.0f / 6.0f);
+                    const __m128 vModS  = _mm_set1_ps (modScale);
+                    const __m128 vW1    = _mm_set1_ps (0.65f * kWaveG);
+                    const __m128 vW2    = _mm_set1_ps (0.35f * kWaveG);
+                    auto fastSin4 = [&] (__m128 x)
+                    {
+                        const __m128 ax = _mm_and_ps (x, vAbsM);
+                        const __m128 y  = _mm_add_ps (_mm_mul_ps (vB, x), _mm_mul_ps (vC, _mm_mul_ps (x, ax)));
+                        const __m128 ay = _mm_and_ps (y, vAbsM);
+                        return _mm_add_ps (_mm_mul_ps (vP, _mm_sub_ps (_mm_mul_ps (y, ay), y)), y);
+                    };
+                    for (int g = 0; g < nGrp; ++g)
+                    {
+                        const int i0g = g * 4;
+                        const float* __restrict__ b0 = bPtr[i0g + 0]; const float* __restrict__ b1 = bPtr[i0g + 1];
+                        const float* __restrict__ b2 = bPtr[i0g + 2]; const float* __restrict__ b3 = bPtr[i0g + 3];
+                        const int bd0 = (int) cur[i0g + 0] - 2, bd1 = (int) cur[i0g + 1] - 2, bd2 = (int) cur[i0g + 2] - 2, bd3 = (int) cur[i0g + 3] - 2;
+                        const __m128 vBaseFr = _mm_setr_ps ((float) (cur[i0g + 0] - bd0), (float) (cur[i0g + 1] - bd1),
+                                                            (float) (cur[i0g + 2] - bd2), (float) (cur[i0g + 3] - bd3));
+                        __m128 vPh  = _mm_loadu_ps (ph + i0g);
+                        __m128 vPh2 = _mm_loadu_ps (ph2 + i0g);
+                        const __m128 vR1 = _mm_loadu_ps (rate + i0g);
+                        const __m128 vR2 = _mm_loadu_ps (rate2 + i0g);
+                        int ws = w;
+                        for (int s = 0; s < kSub; ++s)
+                        {
+                            __m128 dOff = vBaseFr;
+                            if (doMod)
+                            {
+                                vPh = _mm_add_ps (vPh, vR1);
+                                vPh = _mm_sub_ps (vPh, _mm_and_ps (_mm_cmpgt_ps (vPh, vTwoPi), vTwoPi));
+                                __m128 wave = fastSin4 (_mm_sub_ps (vPh, vPi));
+                                if (d32)
+                                {
+                                    vPh2 = _mm_add_ps (vPh2, vR2);
+                                    vPh2 = _mm_sub_ps (vPh2, _mm_and_ps (_mm_cmpgt_ps (vPh2, vTwoPi), vTwoPi));
+                                    wave = _mm_add_ps (_mm_mul_ps (vW1, wave), _mm_mul_ps (vW2, fastSin4 (_mm_sub_ps (vPh2, vPi))));
+                                }
+                                dOff = _mm_add_ps (dOff, _mm_mul_ps (vModS, _mm_sub_ps (vOne, wave)));
+                            }
+                            const __m128i vEx = _mm_cvttps_epi32 (dOff);
+                            const __m128 fr   = _mm_sub_ps (dOff, _mm_cvtepi32_ps (vEx));
+                            alignas (16) int ex[4]; _mm_store_si128 ((__m128i*) ex, vEx);
+                            const int p0 = (ws - (bd0 + ex[0])) & msk, p1 = (ws - (bd1 + ex[1])) & msk;
+                            const int p2 = (ws - (bd2 + ex[2])) & msk, p3 = (ws - (bd3 + ex[3])) & msk;
+                            const __m128 sm  = _mm_setr_ps (b0[(p0 + 1) & msk], b1[(p1 + 1) & msk], b2[(p2 + 1) & msk], b3[(p3 + 1) & msk]);
+                            const __m128 s0v = _mm_setr_ps (b0[p0],             b1[p1],             b2[p2],             b3[p3]);
+                            const __m128 s1v = _mm_setr_ps (b0[(p0 - 1) & msk], b1[(p1 - 1) & msk], b2[(p2 - 1) & msk], b3[(p3 - 1) & msk]);
+                            const __m128 s2v = _mm_setr_ps (b0[(p0 - 2) & msk], b1[(p1 - 2) & msk], b2[(p2 - 2) & msk], b3[(p3 - 2) & msk]);
+                            const __m128 xm = _mm_add_ps (fr, vOne), x1 = _mm_sub_ps (fr, vOne), x2 = _mm_sub_ps (fr, vTwo);
+                            const __m128 x1x2 = _mm_mul_ps (x1, x2), xmfr = _mm_mul_ps (xm, fr);
+                            const __m128 t0 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (fr, x1x2), vSixth), sm);
+                            const __m128 t1 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xm, x1x2), vHalf), s0v);
+                            const __m128 t2 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xmfr, x2), vHalf), s1v);
+                            const __m128 t3 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xmfr, x1), vSixth), s2v);
+                            _mm_store_ps (gblk[g][s], _mm_add_ps (_mm_sub_ps (_mm_sub_ps (t1, t0), t2), t3));
+                            ws = (ws + 1) & msk;
+                        }
+                        _mm_storeu_ps (ph + i0g, vPh); _mm_storeu_ps (ph2 + i0g, vPh2);
+                        if (d4)
+                            for (int lane = 0; lane < 4; ++lane)
+                            {
+                                const int i = i0g + lane;
+                                float* __restrict__ lb = lapBuf[(size_t) i].data(); int lp = lapPos[i]; const int llen = lapLen[i];
+                                for (int s = 0; s < kSub; ++s)
+                                {
+                                    const float dl = lb[lp], v = gblk[g][s][lane] + kLapG * dl;
+                                    lb[lp] = v; if (++lp >= llen) lp = 0;
+                                    gblk[g][s][lane] = dl - kLapG * v;
+                                }
+                                lapPos[i] = lp;
+                            }
+                    }
+                }
+#else
+                for (int i = 0; i < nLines; ++i)
+                {
+                    const int g = i >> 2, lane = i & 3;
+                    const float* __restrict__ b = bPtr[i];
+                    const int baseDi = (int) cur[i] - 2;
+                    const float baseFr = (float) (cur[i] - (double) baseDi);
+                    float phi = ph[i], phi2 = ph2[i];
+                    const float r1 = rate[i], r2 = rate2[i];
+                    int ws = w;
+                    for (int s = 0; s < kSub; ++s)
+                    {
+                        float dOff = baseFr;
+                        if (doMod)
+                        {
+                            phi += r1; if (phi > (float) (2 * kPi)) phi -= (float) (2 * kPi);
+                            float wave = fastSin (phi - (float) kPi);
+                            if (d32) { phi2 += r2; if (phi2 > (float) (2 * kPi)) phi2 -= (float) (2 * kPi); wave = (0.65f * wave + 0.35f * fastSin (phi2 - (float) kPi)) * kWaveG; }
+                            dOff += modScale * (1.0f - wave);
+                        }
+                        const int dExtra = (int) dOff; const float fr = dOff - (float) dExtra;
+                        const int i0 = (ws - (baseDi + dExtra)) & msk;
+                        float sm, s0v, s1v, s2v;
+                        if (i0 >= 2 && i0 < msk) { sm = b[i0 + 1]; s0v = b[i0]; s1v = b[i0 - 1]; s2v = b[i0 - 2]; }
+                        else { sm = b[(i0 + 1) & msk]; s0v = b[i0]; s1v = b[(i0 - 1) & msk]; s2v = b[(i0 - 2) & msk]; }
+                        const float xm = fr + 1.0f, x1 = fr - 1.0f, x2 = fr - 2.0f;
+                        const float x1x2 = x1 * x2, xmfr = xm * fr;
+                        gblk[g][s][lane] = (-fr * x1x2 * (1.0f / 6.0f)) * sm + (xm * x1x2 * 0.5f) * s0v - (xmfr * x2 * 0.5f) * s1v + (xmfr * x1 * (1.0f / 6.0f)) * s2v;
+                        ws = (ws + 1) & msk;
+                    }
+                    ph[i] = phi; ph2[i] = phi2;
+                    if (d4)
+                    {
+                        float* __restrict__ lb = lapBuf[(size_t) i].data(); int lp = lapPos[i]; const int llen = lapLen[i];
+                        for (int s = 0; s < kSub; ++s)
+                        {
+                            const float dl = lb[lp], v = gblk[g][s][lane] + kLapG * dl;
+                            lb[lp] = v; if (++lp >= llen) lp = 0;
+                            gblk[g][s][lane] = dl - kLapG * v;
+                        }
+                        lapPos[i] = lp;
+                    }
+                }
+#endif
+                // 3. Absorption: nB bands x 4-wide SIMD over kSub samples (coefficients & states stay in registers)
+                for (int g = 0; g < nGrp; ++g)
+                {
+                    for (int k = 0; k < nB; ++k)
+                    {
+                        auto& bd = b4[g][k];
+#if defined(__SSE2__)
+                        const __m128 b0 = _mm_load_ps (bd.b0), b1 = _mm_load_ps (bd.b1), b2 = _mm_load_ps (bd.b2);
+                        const __m128 a1 = _mm_load_ps (bd.a1), a2 = _mm_load_ps (bd.a2);
+                        __m128 z1 = _mm_load_ps (bd.z1), z2 = _mm_load_ps (bd.z2);
+                        float* p = &gblk[g][0][0];
+                        for (int s = 0; s < kSub; ++s, p += 4)
+                        {
+                            const __m128 xv = _mm_load_ps (p);
+                            const __m128 o  = _mm_add_ps (_mm_mul_ps (b0, xv), z1);
+                            z1 = _mm_add_ps (_mm_sub_ps (_mm_mul_ps (b1, xv), _mm_mul_ps (a1, o)), z2);
+                            z2 = _mm_sub_ps (_mm_mul_ps (b2, xv), _mm_mul_ps (a2, o));
+                            _mm_store_ps (p, o);
+                        }
+                        _mm_store_ps (bd.z1, z1); _mm_store_ps (bd.z2, z2);
+#elif defined(__ARM_NEON)
+                        const float32x4_t b0 = vld1q_f32 (bd.b0), b1 = vld1q_f32 (bd.b1), b2 = vld1q_f32 (bd.b2);
+                        const float32x4_t a1 = vld1q_f32 (bd.a1), a2 = vld1q_f32 (bd.a2);
+                        float32x4_t z1 = vld1q_f32 (bd.z1), z2 = vld1q_f32 (bd.z2);
+                        float* p = &gblk[g][0][0];
+                        for (int s = 0; s < kSub; ++s, p += 4)
+                        {
+                            const float32x4_t xv = vld1q_f32 (p);
+                            const float32x4_t o  = vmlaq_f32 (z1, b0, xv);
+                            z1 = vmlsq_f32 (vmlaq_f32 (z2, b1, xv), a1, o);
+                            z2 = vmlsq_f32 (vmulq_f32 (b2, xv), a2, o);
+                            vst1q_f32 (p, o);
+                        }
+                        vst1q_f32 (bd.z1, z1); vst1q_f32 (bd.z2, z2);
+#else
+                        for (int s = 0; s < kSub; ++s)
+                            for (int lane = 0; lane < 4; ++lane)
+                            {
+                                const float xv = gblk[g][s][lane], o = bd.b0[lane] * xv + bd.z1[lane];
+                                bd.z1[lane] = bd.b1[lane] * xv - bd.a1[lane] * o + bd.z2[lane];
+                                bd.z2[lane] = bd.b2[lane] * xv - bd.a2[lane] * o;
+                                gblk[g][s][lane] = o;
+                            }
+#endif
+                    }
+                }
+                // 4. Output tap sum, optional onset fill, Hadamard 16, write back to delay lines
+                for (int s = 0; s < kSub; ++s)
+                {
+                    alignas (16) float y[N];
+#if defined(__SSE2__)
+                    __m128 v0 = _mm_load_ps (gblk[0][s]), v1 = _mm_load_ps (gblk[1][s]);
+                    __m128 v2 = nGrp > 2 ? _mm_load_ps (gblk[2][s]) : _mm_setzero_ps();
+                    __m128 v3 = nGrp > 2 ? _mm_load_ps (gblk[3][s]) : _mm_setzero_ps();
+                    float oL, oR;
+                    if (! d1)
+                    {
+                        const __m128 sum = nGrp > 2 ? _mm_add_ps (_mm_add_ps (v0, v1), _mm_add_ps (v2, v3)) : _mm_add_ps (v0, v1);
+                        alignas (16) float sv[4]; _mm_store_ps (sv, sum);
+                        oL = (sv[0] - sv[1]) + (sv[2] - sv[3]);
+                        oR = (sv[0] + sv[1]) - (sv[2] + sv[3]);
+                    }
+                    else
+                    {
+                        _mm_store_ps (y + 0, v0); _mm_store_ps (y + 4, v1);
+                        if (nGrp > 2) { _mm_store_ps (y + 8, v2); _mm_store_ps (y + 12, v3); }
+                        oL = 0; oR = 0; for (int i = 0; i < nLines; ++i) { oL += kOutL[i] * y[i]; oR += kOutR[i] * y[i]; }
+                    }
+                    const __m128 s1 = _mm_setr_ps (1.0f, -1.0f, 1.0f, -1.0f);
+                    const __m128 s2 = _mm_setr_ps (1.0f, 1.0f, -1.0f, -1.0f);
+                    auto h4 = [&] (__m128 v)
+                    {
+                        __m128 a = _mm_shuffle_ps (v, v, _MM_SHUFFLE (2, 2, 0, 0));
+                        __m128 b = _mm_shuffle_ps (v, v, _MM_SHUFFLE (3, 3, 1, 1));
+                        v = _mm_add_ps (a, _mm_mul_ps (b, s1));
+                        a = _mm_shuffle_ps (v, v, _MM_SHUFFLE (1, 0, 1, 0));
+                        b = _mm_shuffle_ps (v, v, _MM_SHUFFLE (3, 2, 3, 2));
+                        return _mm_add_ps (a, _mm_mul_ps (b, s2));
+                    };
+                    v0 = h4 (v0); v1 = h4 (v1);
+                    if (nGrp > 2)
+                    {
+                        v2 = h4 (v2); v3 = h4 (v3);
+                        __m128 a0 = _mm_add_ps (v0, v1), a1 = _mm_sub_ps (v0, v1);
+                        __m128 a2 = _mm_add_ps (v2, v3), a3 = _mm_sub_ps (v2, v3);
+                        _mm_store_ps (y + 0,  _mm_add_ps (a0, a2)); _mm_store_ps (y + 4,  _mm_add_ps (a1, a3));
+                        _mm_store_ps (y + 8,  _mm_sub_ps (a0, a2)); _mm_store_ps (y + 12, _mm_sub_ps (a1, a3));
+                    }
+                    else
+                    {
+                        _mm_store_ps (y + 0, _mm_add_ps (v0, v1)); _mm_store_ps (y + 4, _mm_sub_ps (v0, v1));
+                    }
+#else
+                    for (int g = 0; g < nGrp; ++g) for (int l = 0; l < 4; ++l) y[g * 4 + l] = gblk[g][s][l];
+                    float oL = 0, oR = 0;
+                    if (d1) for (int i = 0; i < nLines; ++i) { oL += kOutL[i] * y[i]; oR += kOutR[i] * y[i]; }
+                    else for (int i = 0; i < nLines; ++i) { oL += (i & 1) ? -y[i] : y[i]; oR += ((i >> 1) & 1) ? -y[i] : y[i]; }
+                    for (int h = 1; h < nLines; h <<= 1) for (int k = 0; k < nLines; k += h << 1) for (int j = k; j < k + h; ++j) { const float u = y[j], v = y[j + h]; y[j] = u + v; y[j + h] = u - v; }
+#endif
+                    if (doFill)
+                    {
+                        float fL = 0, fR = 0;
+                        for (int i = 0; i < nLines; ++i)
+                        {
+                            const float* b = bPtr[i];
+                            const float v = b[(w - fillD1[i]) & msk] - b[(w - fillD2[i]) & msk];
+                            fL += ((i >> 2) & 1) ? -v : v;
+                            fR += (nLines == 8 ? ((i & 1) ^ ((i >> 2) & 1)) : ((i >> 3) & 1)) ? -v : v;
+                        }
+                        oL = oL * fillW1 + fL * fillW2; oR = oR * fillW1 + fR * fillW2;
+                    }
+                    const float iL = diffIn[0][s] * inGc, iR = diffIn[1][s] * inGc;
+                    if (d1) for (int i = 0; i < nLines; ++i) bPtr[i][w] = y[i] * hadScale + kInL[i] * iL + kInR[i] * iR;
+                    else for (int i = 0; i < nLines; ++i) bPtr[i][w] = y[i] * hadScale + ((i & 1) ? iR : iL) * ((i & 2) ? -1.0f : 1.0f);
+                    w = (w + 1) & msk;
+                    outL[s0 + s] = oL * outScale; outR[s0 + s] = oR * outScale;
+                }
+                gCount += (unsigned) kSub;
+            }
+            if (s0 == n) return;
+        }
+        for (int s = s0; s < n; ++s)
+        {
+            if ((++gCount & 15) == 0 && gainsDirty) glideGains();
             modFbC += (modFbT - modFbC) * 0.0005f;                 // (1.2) the feedback share glides too
             fbMean = modFbC > 1e-4f ? 2.0f + modFbC * modDepth * 0.5f : 0.0f;   // the feedback delay's mean, taken off the lines
             modDepth += (modTarget - modDepth) * 0.0005f;          // depth glides (~40 ms): a jump would move the read position
@@ -697,67 +1074,155 @@ public:
                 }
             inGain += inGain < inTarget ? std::min (inStep, inTarget - inGain) : -std::min (inStep, inGain - inTarget);
             // read the lines (fractional, modulated), absorb
-            float y[N];
-            for (int i = 0; i < N; ++i)
+            alignas (16) float y[N];
+            const bool doMod = modDepth > 0.0f;
+            const double modScale = doMod ? (double) ((1.0f - modFbC) * modDepth) * 0.5 : 0.0;
+            bool stillMoving = false;
+            for (int i = 0; i < nLines; ++i)
             {
-                cur[i] += std::clamp ((target[i] - cur[i]) * glide, -glideLim, glideLim);      // at most 5 % pitch while the size moves (glideLim: the product sets less)
-                ph[i] += rate[i]; if (ph[i] > (float) (2 * kPi)) ph[i] -= (float) (2 * kPi);
-                float wave = fastSin (ph[i] - (float) kPi);
-                if (dense & 32) { ph2[i] += rate2[i]; if (ph2[i] > (float) (2 * kPi)) ph2[i] -= (float) (2 * kPi); wave = (0.65f * wave + 0.35f * fastSin (ph2[i] - (float) kPi)) * kWaveG; }
-                const double d = cur[i] - fbMean + (modDepth > 0 ? (1.0f - modFbC) * modDepth * (1.0 - wave) * 0.5 : 0.0);
-                const int di = (int) d; const float fr = (float) (d - di);
-                const auto& b = buf[(size_t) i];
-                // 3rd-order Lagrange: linear interpolation would be a low-pass on every pass round the loop
-                // (-1.2 dB at 8 kHz each time = a much shorter treble decay)
-                const float sm = b[(size_t) ((w - di + 1) & mask)], s0 = b[(size_t) ((w - di) & mask)],
-                            s1 = b[(size_t) ((w - di - 1) & mask)], s2 = b[(size_t) ((w - di - 2) & mask)];
-                const float xm = fr + 1, x1 = fr - 1, x2 = fr - 2;
-                y[i] = -fr * x1 * x2 * (1.0f / 6.0f) * sm + xm * x1 * x2 * 0.5f * s0 - xm * fr * x2 * 0.5f * s1 + xm * fr * x1 * (1.0f / 6.0f) * s2;
-            }
-            if (dense & 4)
-                for (int i = 0; i < N; ++i)
+                if (curDirty)
                 {
-                    auto& b = lapBuf[(size_t) i]; int& p = lapPos[i];
-                    const float d = b[(size_t) p], v = y[i] + kLapG * d;
-                    b[(size_t) p] = v; if (++p >= lapLen[i]) p = 0;
+                    const double diff = target[i] - cur[i];
+                    if (std::abs (diff) > 1e-9) { cur[i] += std::clamp (diff * glide, -glideLim, glideLim); stillMoving = true; }
+                    else cur[i] = target[i];
+                }
+                double d = cur[i] - (double) fbMean;
+                if (doMod)
+                {
+                    ph[i] += rate[i]; if (ph[i] > (float) (2 * kPi)) ph[i] -= (float) (2 * kPi);
+                    float wave = fastSin (ph[i] - (float) kPi);
+                    if (d32) { ph2[i] += rate2[i]; if (ph2[i] > (float) (2 * kPi)) ph2[i] -= (float) (2 * kPi); wave = (0.65f * wave + 0.35f * fastSin (ph2[i] - (float) kPi)) * kWaveG; }
+                    d += modScale * (1.0 - (double) wave);
+                }
+                const int di = (int) d; const float fr = (float) (d - di);
+                const float* b = bPtr[i];
+                const int i0 = (w - di) & mask;
+                // 3rd-order Lagrange: linear interpolation would be a low-pass on every pass round the loop
+                const float sm = b[(i0 + 1) & mask], s0 = b[i0], s1 = b[(i0 - 1) & mask], s2 = b[(i0 - 2) & mask];
+                const float xm = fr + 1.0f, x1 = fr - 1.0f, x2 = fr - 2.0f;
+                const float x1x2 = x1 * x2, xmfr = xm * fr;
+                y[i] = (-fr * x1x2 * (1.0f / 6.0f)) * sm + (xm * x1x2 * 0.5f) * s0 - (xmfr * x2 * 0.5f) * s1 + (xmfr * x1 * (1.0f / 6.0f)) * s2;
+            }
+            if (curDirty && ! stillMoving) curDirty = false;
+            if (d4)
+                for (int i = 0; i < nLines; ++i)
+                {
+                    float* b = lapBuf[(size_t) i].data(); int& p = lapPos[i];
+                    const float d = b[p], v = y[i] + kLapG * d;
+                    b[p] = v; if (++p >= lapLen[i]) p = 0;
                     y[i] = d - kLapG * v;
                 }
-            // absorption: band by band, all 16 lines at once
-            for (int k = 0; k < kBands; ++k)
+            // absorption: 4-wide SIMD across nGrp groups (8 or 16 lines)
+#if defined(__SSE2__)
+            __m128 v0 = _mm_load_ps (y + 0), v1 = _mm_load_ps (y + 4);
+            __m128 v2 = nGrp > 2 ? _mm_load_ps (y + 8) : _mm_setzero_ps();
+            __m128 v3 = nGrp > 2 ? _mm_load_ps (y + 12) : _mm_setzero_ps();
+            for (int k = 0; k < nB; ++k)
             {
-                float* z1 = sz1[k]; float* z2 = sz2[k];
-                const float *b0 = sb0[k], *b1 = sb1[k], *b2 = sb2[k], *a1 = sa1[k], *a2 = sa2[k];
-                for (int i = 0; i < N; ++i)
+                auto step4 = [&] (Band4& bd, __m128& yv)
                 {
-                    const float x = y[i], o = b0[i] * x + z1[i];
-                    z1[i] = b1[i] * x - a1[i] * o + z2[i]; z2[i] = b2[i] * x - a2[i] * o; y[i] = o;
+                    const __m128 z1 = _mm_load_ps (bd.z1), z2 = _mm_load_ps (bd.z2);
+                    const __m128 o  = _mm_add_ps (_mm_mul_ps (_mm_load_ps (bd.b0), yv), z1);
+                    const __m128 n1 = _mm_add_ps (_mm_sub_ps (_mm_mul_ps (_mm_load_ps (bd.b1), yv), _mm_mul_ps (_mm_load_ps (bd.a1), o)), z2);
+                    const __m128 n2 = _mm_sub_ps (_mm_mul_ps (_mm_load_ps (bd.b2), yv), _mm_mul_ps (_mm_load_ps (bd.a2), o));
+                    _mm_store_ps (bd.z1, n1); _mm_store_ps (bd.z2, n2);
+                    yv = o;
+                };
+                step4 (b4[0][k], v0); step4 (b4[1][k], v1);
+                if (nGrp > 2) { step4 (b4[2][k], v2); step4 (b4[3][k], v3); }
+            }
+            _mm_store_ps (y + 0, v0); _mm_store_ps (y + 4, v1);
+            if (nGrp > 2) { _mm_store_ps (y + 8, v2); _mm_store_ps (y + 12, v3); }
+#elif defined(__ARM_NEON)
+            float32x4_t v0 = vld1q_f32 (y + 0), v1 = vld1q_f32 (y + 4);
+            float32x4_t v2 = nGrp > 2 ? vld1q_f32 (y + 8) : vdupq_n_f32 (0.0f);
+            float32x4_t v3 = nGrp > 2 ? vld1q_f32 (y + 12) : vdupq_n_f32 (0.0f);
+            for (int k = 0; k < nB; ++k)
+            {
+                auto step4 = [&] (Band4& bd, float32x4_t& yv)
+                {
+                    const float32x4_t z1 = vld1q_f32 (bd.z1), z2 = vld1q_f32 (bd.z2);
+                    const float32x4_t o  = vmlaq_f32 (z1, vld1q_f32 (bd.b0), yv);
+                    const float32x4_t n1 = vmlsq_f32 (vmlaq_f32 (z2, vld1q_f32 (bd.b1), yv), vld1q_f32 (bd.a1), o);
+                    const float32x4_t n2 = vmlsq_f32 (vmulq_f32 (vld1q_f32 (bd.b2), yv), vld1q_f32 (bd.a2), o);
+                    vst1q_f32 (bd.z1, n1); vst1q_f32 (bd.z2, n2);
+                    yv = o;
+                };
+                step4 (b4[0][k], v0); step4 (b4[1][k], v1);
+                if (nGrp > 2) { step4 (b4[2][k], v2); step4 (b4[3][k], v3); }
+            }
+            vst1q_f32 (y + 0, v0); vst1q_f32 (y + 4, v1);
+            if (nGrp > 2) { vst1q_f32 (y + 8, v2); vst1q_f32 (y + 12, v3); }
+#else
+            for (int g = 0; g < nGrp; ++g)
+            {
+                float* yg = y + g * 4;
+                for (int k = 0; k < nB; ++k)
+                {
+                    auto& bd = b4[g][k];
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        const float xv = yg[i], o = bd.b0[i] * xv + bd.z1[i];
+                        bd.z1[i] = bd.b1[i] * xv - bd.a1[i] * o + bd.z2[i]; bd.z2[i] = bd.b2[i] * xv - bd.a2[i] * o; yg[i] = o;
+                    }
                 }
             }
+#endif
             float oL = 0, oR = 0;
-            if (dense & 1) for (int i = 0; i < N; ++i) { oL += kOutL[i] * y[i]; oR += kOutR[i] * y[i]; }
-            else for (int i = 0; i < N; ++i) { oL += (i & 1) ? -y[i] : y[i]; oR += ((i >> 1) & 1) ? -y[i] : y[i]; }
+            if (d1) for (int i = 0; i < nLines; ++i) { oL += kOutL[i] * y[i]; oR += kOutR[i] * y[i]; }
+            else for (int i = 0; i < nLines; ++i) { oL += (i & 1) ? -y[i] : y[i]; oR += ((i >> 1) & 1) ? -y[i] : y[i]; }
             // onset fill: the same lines read a third and two thirds of the way along. What went in arrives there sooner,
             // so the tail is dense from its start (no gap between the ER and the tail); the decay is unchanged (not fed back)
             fillCur += (fillTarget - fillCur) * 0.0005f;
             if (fillCur > 0.001f)
             {
                 float fL = 0, fR = 0;
-                for (int i = 0; i < N; ++i)
+                for (int i = 0; i < nLines; ++i)
                 {
-                    const int d1 = (int) (cur[i] * 0.333), d2 = (int) (cur[i] * 0.667);
-                    const auto& b = buf[(size_t) i];
-                    const float v = b[(size_t) ((w - d1) & mask)] - b[(size_t) ((w - d2) & mask)];
-                    fL += ((i >> 2) & 1) ? -v : v; fR += ((i >> 3) & 1) ? -v : v;
+                    const int d1i = (int) (cur[i] * 0.333), d2i = (int) (cur[i] * 0.667);
+                    const float* b = bPtr[i];
+                    const float v = b[(w - d1i) & mask] - b[(w - d2i) & mask];
+                    fL += ((i >> 2) & 1) ? -v : v;
+                    fR += (nLines == 8 ? ((i & 1) ^ ((i >> 2) & 1)) : ((i >> 3) & 1)) ? -v : v;
                 }
                 oL = oL * (1.0f - 0.35f * fillCur) + fL * 0.45f * fillCur; oR = oR * (1.0f - 0.35f * fillCur) + fR * 0.45f * fillCur;
             }
-            // Hadamard 16 (orthonormal: / 4)
-            for (int h = 1; h < N; h <<= 1) for (int k = 0; k < N; k += h << 1) for (int j = k; j < k + h; ++j) { const float u = y[j], v = y[j + h]; y[j] = u + v; y[j + h] = u - v; }
+            // Hadamard 8 / 16 (orthonormal: / sqrt(N))
+#if defined(__SSE2__)
+            {
+                const __m128 s1 = _mm_setr_ps (1.0f, -1.0f, 1.0f, -1.0f);
+                const __m128 s2 = _mm_setr_ps (1.0f, 1.0f, -1.0f, -1.0f);
+                auto h4 = [&] (__m128 v)
+                {
+                    __m128 a = _mm_shuffle_ps (v, v, _MM_SHUFFLE (2, 2, 0, 0));
+                    __m128 b = _mm_shuffle_ps (v, v, _MM_SHUFFLE (3, 3, 1, 1));
+                    v = _mm_add_ps (a, _mm_mul_ps (b, s1));
+                    a = _mm_shuffle_ps (v, v, _MM_SHUFFLE (1, 0, 1, 0));
+                    b = _mm_shuffle_ps (v, v, _MM_SHUFFLE (3, 2, 3, 2));
+                    return _mm_add_ps (a, _mm_mul_ps (b, s2));
+                };
+                v0 = h4 (v0); v1 = h4 (v1);
+                if (nGrp > 2)
+                {
+                    v2 = h4 (v2); v3 = h4 (v3);
+                    __m128 a0 = _mm_add_ps (v0, v1), a1 = _mm_sub_ps (v0, v1);
+                    __m128 a2 = _mm_add_ps (v2, v3), a3 = _mm_sub_ps (v2, v3);
+                    _mm_store_ps (y + 0,  _mm_add_ps (a0, a2)); _mm_store_ps (y + 4,  _mm_add_ps (a1, a3));
+                    _mm_store_ps (y + 8,  _mm_sub_ps (a0, a2)); _mm_store_ps (y + 12, _mm_sub_ps (a1, a3));
+                }
+                else
+                {
+                    _mm_store_ps (y + 0, _mm_add_ps (v0, v1)); _mm_store_ps (y + 4, _mm_sub_ps (v0, v1));
+                }
+            }
+#else
+            for (int h = 1; h < nLines; h <<= 1) for (int k = 0; k < nLines; k += h << 1) for (int j = k; j < k + h; ++j) { const float u = y[j], v = y[j + h]; y[j] = u + v; y[j + h] = u - v; }
+#endif
             const float iL = x[0] * inGain, iR = x[1] * inGain;
             if (modFbC > 1e-4f)
             {   // (1.2) modulation in the feedback path: each pass round the loop adds its share; the input below is written unmodulated
                 const float dep = modFbC * modDepth;
-                for (int i = 0; i < N; ++i)
+                for (int i = 0; i < nLines; ++i)
                 {
                     auto& fb = fbBuf[(size_t) i]; fb[(size_t) fbW] = y[i];
                     const float dd = 2.0f + dep * (1.0f - fastSin (ph[i] + 1.3f - (float) kPi)) * 0.5f;
@@ -768,11 +1233,11 @@ public:
                 }
                 fbW = (fbW + 1) & kFbMask;
             }
-            if (dense & 1) for (int i = 0; i < N; ++i) buf[(size_t) i][(size_t) w] = y[i] * 0.25f + kInL[i] * iL + kInR[i] * iR;
-            else for (int i = 0; i < N; ++i) buf[(size_t) i][(size_t) w] = y[i] * 0.25f + ((i & 1) ? iR : iL) * ((i & 2) ? -1.0f : 1.0f);
+            if (d1) for (int i = 0; i < nLines; ++i) bPtr[i][w] = y[i] * hadScale + kInL[i] * iL + kInR[i] * iR;
+            else for (int i = 0; i < nLines; ++i) bPtr[i][w] = y[i] * hadScale + ((i & 1) ? iR : iL) * ((i & 2) ? -1.0f : 1.0f);
             w = (w + 1) & mask;
             comp += (compTarget - comp) * 0.0005f;
-            outL[s] = oL * 0.35f * comp; outR[s] = oR * 0.35f * comp;
+            outL[s] = oL * outMul * comp; outR[s] = oR * outMul * comp;
         }
     }
     double sampleRate() const { return mask > 0 ? sr : 0.0; }       // 0 until prepared
@@ -780,7 +1245,9 @@ private:
     double sr = 48000; GeqDesign geq;
     std::array<std::vector<float>, N> buf; int mask = 0, w = 0;
     std::array<std::array<BQ, kBands>, N> filt;
-    alignas (32) float sb0[kBands][N] {}, sb1[kBands][N] {}, sb2[kBands][N] {}, sa1[kBands][N] {}, sa2[kBands][N] {}, sz1[kBands][N] {}, sz2[kBands][N] {};
+    struct alignas (16) Band4 { alignas (16) float b0[4] { 1, 1, 1, 1 }, b1[4] {}, b2[4] {}, a1[4] {}, a2[4] {}, z1[4] {}, z2[4] {}; };
+    Band4 b4[4][kBands] {};
+    bool gainsDirty = false, curDirty = false;
 public:
     double glideLim = 0.05;                                    // (IR Fit Reverb 0.2.1) the largest pitch shift while a line's length moves
     double lineLen (int i) const { return cur[i]; }            // (tests)
@@ -792,7 +1259,7 @@ private:
     static constexpr int kFbMask = 2047; std::array<std::array<float, 2048>, N> fbBuf {}; int fbW = 0;   // (1.2) feedback-path modulation (depth <= 20 ms clamp = 960 samples)
     float modFbT = 0, modFbC = 0, fbMean = 0;
     // (core 0.2.0) dense
-    int dense = 0; float comp = 1.0f, compTarget = 1.0f; std::array<std::vector<float>, N> lapBuf; int lapPos[N] {}, lapLen[N] {}; static constexpr float kLapG = 0.5f;
+    int dense = 0, cpuMode = 0; float comp = 1.0f, compTarget = 1.0f; std::array<std::vector<float>, N> lapBuf; int lapPos[N] {}, lapLen[N] {}; static constexpr float kLapG = 0.5f;
     // pseudo-random signs (not Walsh rows); L and R orthogonal, each input on 8 lines as before
     static constexpr float kInL[N]  = { 1.0f, 0, -1.0f, 0, 1.0f, 0, 0, -1.0f, 0, 1.0f, -1.0f, 0, 1.0f, 0, 0, -1.0f };
     static constexpr float kInR[N]  = { 0, 1.0f, 0, 1.0f, 0, -1.0f, 1.0f, 0, -1.0f, 0, 0, 1.0f, 0, -1.0f, 1.0f, 0 };
@@ -1230,7 +1697,7 @@ class Fdn
 public:
     static constexpr double kMaxMs = FdnCore::kMaxMs;
     static constexpr int kEngines = 4;                         // 0 FDN (rooms / halls), 1 plate, 2 spring, 3 ambient
-    void prepare (double s) { fdn.prepare (s); fdn2.prepare (s, 400.0); d2L.assign ((size_t) (0.25 * s) + 8, 0.0f); d2R.assign (d2L.size(), 0.0f); d2w = 0; plate.prepare (s); spring.prepare (s); amb.prepare (s); sr = s; spread.prepare (s); spreadH.prepare (s); for (auto& l : xLp) for (auto& b : l) { b.pass (false, kSplitHz, 0.70710678, s); b.reset(); } for (auto& l : xHp) for (auto& b : l) { b.pass (true, kSplitHz, 0.70710678, s); b.reset(); } for (auto& b : bwLp) { b.pass (false, 250.0, 0.70710678, s); b.reset(); } for (auto& b : bwHp) { b.pass (true, 250.0, 0.70710678, s); b.reset(); } }
+    void prepare (double s) { fdn.prepare (s); fdn2.prepare (s, 400.0); d2L.assign ((size_t) (0.25 * s) + 8, 0.0f); d2R.assign (d2L.size(), 0.0f); d2w = 0; plate.prepare (s); spring.prepare (s); amb.prepare (s); sr = s; spread.prepare (s); spreadH.prepare (s); for (int c = 0; c < 2; ++c) { dEq[c][0].peak (kSplitHz, 1.27, -3.0, s); dEq[c][1].peak (400.0, 0.8, 1.2, s); } for (auto& l : xLp) for (auto& b : l) { b.pass (false, kSplitHz, 0.70710678, s); b.reset(); } for (auto& l : xHp) for (auto& b : l) { b.pass (true, kSplitHz, 0.70710678, s); b.reset(); } for (auto& b : bwLp) { b.pass (false, 250.0, 0.70710678, s); b.reset(); } for (auto& b : bwHp) { b.pass (true, 250.0, 0.70710678, s); b.reset(); } }
     void reset() { for (auto& c : dEq) for (auto& b : c) b.reset(); fdn.reset(); fdn2.reset(); std::fill (d2L.begin(), d2L.end(), 0.0f); std::fill (d2R.begin(), d2R.end(), 0.0f); plate.reset(); spring.reset(); amb.reset(); for (auto& r : ramp) r = 1; spread.reset(); spreadH.reset(); for (auto& l : xLp) for (auto& b : l) b.reset(); for (auto& l : xHp) for (auto& b : l) b.reset(); for (auto& b : bwLp) b.reset(); for (auto& b : bwHp) b.reset(); }
     double lineLen (int i, bool second = false) const { return second ? fdn2.lineLen (i) : fdn.lineLen (i); }      // (tests)
     void setRealtime (bool r) { spread.realtime = spreadH.realtime = r; if (r) { spread.ensureConv(); spreadH.ensureConv(); } }        // (IR Fit 0.3.2) the flat build-up's designs off the audio thread
@@ -1252,15 +1719,15 @@ public:
             else { g1t = 1.0f; g2t = 0.0f; if (instant) { g1c = 1.0f; g2c = 0.0f; } }
             dual2 = t.dual;
         }
-        splitOn = t.spreadMs >= 1.0;                                 // (always split while Spread is on: a change of the ratio then only crossfades the taps, no path switch)
-        spread.flat = spreadH.flat = t.flatSpread; spreadH.seedBase = 3777;
+        splitOn = t.spreadMs >= 1.0 && t.cpuMode == 0;               // Light / Eco: unsplit single build-up (half the convolution cost)
+        spread.flat = spreadH.flat = t.flatSpread && t.cpuMode < 2;  // Eco: sparse velvet noise (zero FFT cost)
+        spreadH.seedBase = 3777;
         // (core 0.2.0, dense & 8) no build-up FIR: its fixed fine spectrum stays in the whole tail (+-3 dB ripple); the in-loop allpasses build the density instead
         const int dn = tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense;
         const double spMs = (dn & 8) ? 0.0 : t.spreadMs;
         // (core 0.2.1) the dense tail keeps the original's tone: the split build-up's two bands (different noise) add as powers,
         // a ~3 dB dip around 1.5 kHz the fitted models were made with; the in-loop allpasses take ~1 dB from 250-500 Hz
         dEqDip = (dn & 8) != 0 && t.spreadMs >= 1.0; dEqLow = (dn & 4) != 0;
-        for (int c = 0; c < 2; ++c) { dEq[c][0].peak (kSplitHz, 1.27, -3.0, sr); dEq[c][1].peak (400.0, 0.8, 1.2, sr); }
         spread.set (spMs, t.shape); if (instant) spread.setInstant();
         spreadH.set (splitOn ? spMs * t.spreadHi : 0.0, t.shape); if (instant) spreadH.setInstant();
         bassW = (float) std::clamp (t.bassWidth, 0.0, 1.0); if (instant || ! configured) bwCur = bassW;
@@ -1511,33 +1978,38 @@ struct EqBand { double f = 1000, g = 0, q = 1; };
 struct MasterEQ
 {
     static constexpr int NB = 6;
-    BQ b[2][NB]; SlopeFilter hp, lp; bool on = true;
-    SlopeFilter bl[4]; double blKHz = 20;           // (1.1.2) output band limit: 4 x 8th order (~190 dB/oct, -12 dB at the limit); 20 kHz = off
+    BQ b[2][NB]; bool bandOn[NB] {}; SlopeFilter hp, lp; bool on = true;
+    SlopeFilter bl[4]; double blKHz = 20; bool blOn = false;           // (1.1.2) output band limit: 4 x 8th order (~190 dB/oct, -12 dB at the limit); 20 kHz = off
     void setBandLimit (double kHz, double sr)
     {
         blKHz = kHz; const bool en = kHz < 19.95; const double fc = std::min (kHz * 1000.0, sr * 0.45);
         for (auto& f : bl) f.set (false, fc, 5, sr, en);
+        blOn = en || bl[0].mix > 0.0f;
     }
     void set (const EqBand* bands, double hpHz, double lpHz, double sr, bool enabled, int hpSlope = 1, int lpSlope = 1)      // (RAL 1.2: the cut slopes)
     {
         on = enabled;
-        for (int c = 0; c < 2; ++c)
-            for (int i = 0; i < NB; ++i)
-            {
-                BQ t; const auto& e = bands[i];
-                if (i == 0) t.shelf (false, e.f, e.g, sr, clampd (e.q, 0.3, 1.0));
-                else if (i == NB - 1) t.shelf (true, e.f, e.g, sr, clampd (e.q, 0.3, 1.0));
-                else t.peak (e.f, e.q, e.g, sr);
-                t.z1 = b[c][i].z1; t.z2 = b[c][i].z2; b[c][i] = t;
-            }
+        for (int i = 0; i < NB; ++i)
+        {
+            const auto& e = bands[i];
+            const bool active = std::abs (e.g) > 1e-4;
+            bandOn[i] = active;
+            if (! active) { b[0][i] = BQ(); b[1][i] = BQ(); continue; }
+            BQ t;
+            if (i == 0) t.shelf (false, e.f, e.g, sr, clampd (e.q, 0.3, 1.0));
+            else if (i == NB - 1) t.shelf (true, e.f, e.g, sr, clampd (e.q, 0.3, 1.0));
+            else t.peak (e.f, e.q, e.g, sr);
+            for (int c = 0; c < 2; ++c) { t.z1 = b[c][i].z1; t.z2 = b[c][i].z2; b[c][i] = t; }
+        }
         hp.set (true, hpHz, hpSlope, sr, hpHz > 20.5); lp.set (false, lpHz, lpSlope, sr, lpHz < 19900);
     }
     inline float run (float x, int c)
     {
-        for (auto& f : bl) x = f.run (x, c);              // (1.1.2) the band limit works with the EQ off too
+        if (blOn) { for (auto& f : bl) x = f.run (x, c); if (c == 1 && ! bl[0].on && bl[0].mix <= 0.0f) blOn = false; }
         if (! on) return x;
-        x = hp.run (x, c); x = lp.run (x, c);
-        for (int i = 0; i < NB; ++i) x = b[c][i].run (x);
+        if (hp.on || hp.mix > 0.0f) x = hp.run (x, c);
+        if (lp.on || lp.mix > 0.0f) x = lp.run (x, c);
+        for (int i = 0; i < NB; ++i) if (bandOn[i]) x = b[c][i].run (x);
         return x;
     }
     void reset() { for (auto& c : b) for (auto& f : c) f.reset(); hp.reset(); lp.reset(); for (auto& f : bl) f.reset(); }

@@ -50,6 +50,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout IRFitProcessor::layout()
     // 1.0.2: the tail's build. Classic = as before (old sessions and presets keep it); Dense = no metallic ringing or flutter
     // (in-loop allpasses, a loop at least 30 ms per second of reverb time, no build-up FIR; see rv::TailSettings::dense)
     L.add (std::make_unique<AudioParameterChoice> (ParameterID { "tailQuality", 1 }, "Tail", StringArray { "Classic", "Dense" }, 0));
+    L.add (std::make_unique<AudioParameterChoice> (ParameterID { "cpuMode", 1 }, "CPU Mode", StringArray { "Full", "Light", "Eco" }, 0));
     return L;
 }
 
@@ -78,6 +79,8 @@ IRFitProcessor::IRFitProcessor()
         }
     for (int i = 0; i < kNumMacros; ++i) { raw[(size_t) i] = apvts.getRawParameterValue (kMacroIds[i]); seen[(size_t) i] = -1e9f; }
     for (int i = 0; i < kNumHyb; ++i) hRaw[(size_t) i] = apvts.getRawParameterValue (kHybIds[i]);
+    tailQRaw = apvts.getRawParameterValue ("tailQuality");
+    cpuModeRaw = apvts.getRawParameterValue ("cpuMode");
     // the engine parameters map() writes, in its order (found once: no string look-ups on the audio thread)
     irfit::map (macros(), res);
     for (int i = 0; i < res.n; ++i)
@@ -283,7 +286,8 @@ void IRFitProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     pushNow();
     post.setTarget (effectivePost(), true);
     eng->setRateAndBufferSizeDetails (sampleRate, maxBlock);
-    eng->tailDense.store (apvts.getRawParameterValue ("tailQuality")->load() > 0.5f ? (4 | 8 | 16 | 32) : 0);   // (1.0.2) before the engine takes its settings
+    eng->tailDense.store (tailQRaw->load (std::memory_order_relaxed) > 0.5f ? (4 | 8 | 16 | 32) : 0);   // (1.0.2) before the engine takes its settings
+    eng->cpuMode.store (juce::jlimit (0, 2, (int) std::lround (cpuModeRaw->load (std::memory_order_relaxed))));
     eng->prepareToPlay (sampleRate, maxBlock);       // (takes every setting at once)
     joinHybrid(); hyb.prepare (sampleRate, maxBlock); pendReady = false; pendSet.reset(); builtSrc = {}; curFilt = {}; doneFilt = {}; wantSrc = {};
     const float m = juce::jlimit (0.0f, 1.0f, raw[12]->load() / 100.0f); dryG = std::min (1.0f, 2 * (1 - m)); wetG = std::min (1.0f, 2 * m);
@@ -301,13 +305,17 @@ void IRFitProcessor::processChunk (float* L, float* R, int n, juce::MidiBuffer& 
     const bool okE = loadedId[0] == wantIdA[0].load(), okT = loadedId[1] == wantIdA[1].load();
     const float bE = okE ? juce::jlimit (0.0f, 1.0f, hRaw[hErBlend]->load() / 100.0f) : 0.0f, bT = okT ? juce::jlimit (0.0f, 1.0f, hRaw[hTailBlend]->load() / 100.0f) : 0.0f;
     const float hp = juce::MathConstants<float>::halfPi, aE = bE > 0 ? std::cos (bE * hp) : 1.0f, aT = bT > 0 ? std::cos (bT * hp) : 1.0f;
-    eng->tailDense.store (apvts.getRawParameterValue ("tailQuality")->load() > 0.5f ? (4 | 8 | 16 | 32) : 0, std::memory_order_relaxed);
+    eng->tailDense.store (tailQRaw->load (std::memory_order_relaxed) > 0.5f ? (4 | 8 | 16 | 32) : 0, std::memory_order_relaxed);
+    eng->cpuMode.store (juce::jlimit (0, 2, (int) std::lround (cpuModeRaw->load (std::memory_order_relaxed))), std::memory_order_relaxed);
     eng->extErG.store (aE, std::memory_order_relaxed); eng->extTailG.store (aT, std::memory_order_relaxed);
     float* ch[2] = { L, R }; juce::AudioBuffer<float> b (ch, 2, n);
     eng->processBlock (b, midi);                     // -> the wet signal (the engine at 100 %)
     if (audioCore.active)
+    {
+        static const float kTapCalDb = std::getenv ("IRFIT_TAPS_022") ? 0.0f : 20.0f * std::log10 (ERProcessor::kWetCal);
         post.setTapTracking (eng->value ("predelay") - audioCore.predelay, eng->value ("size") / std::max (1.0f, audioCore.sizeP),
-                             eng->value ("level") - audioCore.p[irfit::p_level] + (std::getenv ("IRFIT_TAPS_022") ? 0.0f : 20.0f * std::log10 (ERProcessor::kWetCal))       /* (0.3.0) the taps were fitted before the wet bus calibration: 0.2.x played them 12 dB hot */ + (aE < 1.0f ? 20.0f * std::log10 (std::max (1e-8f, aE)) : 0.0f));     // (the taps are the ALGO ER's)
+                             eng->value ("level") - audioCore.p[irfit::p_level] + kTapCalDb + (aE < 1.0f ? 20.0f * std::log10 (std::max (1e-8f, aE)) : 0.0f));     // (the taps are the ALGO ER's)
+    }
     post.process (L, R, n, dryBuf.getReadPointer (0), dryBuf.getReadPointer (1));      // (+ the model's early taps of the input)
     {
         const bool link = hRaw[hLink]->load() > 0.5f;
@@ -326,14 +334,25 @@ void IRFitProcessor::processChunk (float* L, float* R, int n, juce::MidiBuffer& 
     const float m = juce::jlimit (0.0f, 1.0f, raw[12]->load() / 100.0f), dT = std::min (1.0f, 2 * (1 - m)), wT = std::min (1.0f, 2 * m);
     const float* dL = dryBuf.getReadPointer (0); const float* dR = dryBuf.getReadPointer (1);
     const bool want0 = fadeReq.load(); const float dn = (float) (1.0 / (0.010 * sr)), up = (float) (1.0 / (0.030 * sr));
-    for (int i = 0; i < n; ++i)
+    if (! want0 && swHold == 0 && swG >= 1.0f)
     {
-        dryG += 0.003f * (dT - dryG); wetG += 0.003f * (wT - wetG);
-        if (want0) { swG = std::max (0.0f, swG - dn); swHold = (int) (0.040 * sr); }
-        else if (swHold > 0) { --swHold; swG = 0; }
-        else if (swG < 1.0f) swG = std::min (1.0f, swG + up);
-        const float wg = wetG * (0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * swG));
-        L[i] = dL[i] * dryG + L[i] * wg; R[i] = dR[i] * dryG + R[i] * wg;
+        for (int i = 0; i < n; ++i)
+        {
+            dryG += 0.003f * (dT - dryG); wetG += 0.003f * (wT - wetG);
+            L[i] = dL[i] * dryG + L[i] * wetG; R[i] = dR[i] * dryG + R[i] * wetG;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            dryG += 0.003f * (dT - dryG); wetG += 0.003f * (wT - wetG);
+            if (want0) { swG = std::max (0.0f, swG - dn); swHold = (int) (0.040 * sr); }
+            else if (swHold > 0) { --swHold; swG = 0; }
+            else if (swG < 1.0f) swG = std::min (1.0f, swG + up);
+            const float wg = wetG * (0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * swG));
+            L[i] = dL[i] * dryG + L[i] * wg; R[i] = dR[i] * dryG + R[i] * wg;
+        }
     }
     wetMuted = want0 && swG <= 0.0f;
     if (wetMuted.load()) { if (! hybResetReq) { hyb.reset(); hybResetReq = true; } }      // (a switch: the IR's tail restarts clean, as the engine's)

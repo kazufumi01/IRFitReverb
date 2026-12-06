@@ -103,8 +103,8 @@ private:
     KnobLnF lnf;
     struct Knob { juce::Slider s; juce::Label l; std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> a; };
     std::array<Knob, 11> knobs;
-    juce::ComboBox character, era, tailQ;                 // (1.0.2) tailQ: Classic / Dense tail
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> chA, erA, tqA;
+    juce::ComboBox character, era, tailQ, cpuBox;         // (1.0.2) tailQ: Classic / Dense tail; cpuBox: Full / Light / Eco
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> chA, erA, tqA, cpuA;
     juce::TextButton prevBtn { juce::String::fromUTF8 ("\xe2\x97\x80") }, nextBtn { juce::String::fromUTF8 ("\xe2\x96\xb6") }, nameBtn, saveBtn { "Save" }, moreBtn { juce::String::fromUTF8 ("\xe2\x80\xa6") };
     juce::TextButton loadBtn { "Load IR..." }, advBtn { "Advanced" }, cancelBtn { "Cancel" };
     juce::Label status;

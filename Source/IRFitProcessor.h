@@ -148,6 +148,8 @@ private:
     void joinRefine() { refCancel = true; if (refWorker.joinable()) refWorker.join(); refCancel = false; }
     std::unique_ptr<ERProcessor> eng;
     std::array<std::atomic<float>*, kNumMacros> raw {};
+    std::atomic<float>* tailQRaw = nullptr;
+    std::atomic<float>* cpuModeRaw = nullptr;
     std::array<float, kNumMacros> seen {};
     std::vector<juce::RangedAudioParameter*> dst;       // the engine parameters, in the order map() writes them
     std::vector<float> sent; int mixIdx = -1;

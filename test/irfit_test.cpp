@@ -1246,6 +1246,40 @@ int main (int argc, char** argv)
         }
         return 0;
     }
+    if (mode == "cpumodes")
+    {
+        irfit::UserModel M; { auto x = parseXML (File (argv[2])); auto* e = x ? (x->hasTagName ("MODEL") ? x.get() : x->getChildByName ("MODEL")) : nullptr; if (! e || ! irfit::modelFromXml (*e, M)) { std::cout << "no model" << std::endl; return 1; } }
+        const double sr = 48000; const int bs = 256;
+        IRFitProcessor p; p.setRateAndBufferSizeDetails (sr, bs); p.prepareToPlay (sr, bs);
+        p.activateModel (M, true); setM (p, "mix", 100);
+        Random rnd (5); AudioBuffer<float> nb (2, bs), b (2, bs); MidiBuffer midi;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < bs; ++i) nb.setSample (c, i, rnd.nextFloat() - 0.5f);
+        const char* tNames[2] = { "Classic", "Dense" };
+        const char* cNames[3] = { "Full", "Light", "Eco" };
+        for (int tq = 0; tq < 2; ++tq)
+        {
+            setM (p, "tailQuality", (float) tq);
+            for (int cm = 0; cm < 3; ++cm)
+            {
+                setM (p, "cpuMode", (float) cm);
+                // settle 0.5 s (lets snap fade complete)
+                for (int k = 0; k < (int) (0.5 * sr / bs); ++k) { b.makeCopyOf (nb, true); p.processBlock (b, midi); }
+                const int blocks = (int) (10.0 * sr / bs);
+                double rms = 0; bool okFin = true;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int k = 0; k < blocks; ++k)
+                {
+                    b.makeCopyOf (nb, true); p.processBlock (b, midi);
+                    if (k == blocks - 1)
+                        for (int c = 0; c < 2; ++c) for (int i = 0; i < bs; ++i) { float v = b.getSample (c, i); if (! std::isfinite (v)) okFin = false; rms += (double) v * v; }
+                }
+                const double pct = std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count() / 10.0 * 100.0;
+                const double db = 10.0 * std::log10 (rms / (2.0 * bs) + 1e-20);
+                std::cout << "  " << tNames[tq] << " / " << cNames[cm] << ": CPU " << String (pct, 2) << " %   wetRMS " << String (db, 1) << " dBFS" << (okFin ? "" : "  NON-FINITE!") << std::endl;
+            }
+        }
+        return 0;
+    }
     if (mode == "reso") { StringArray f2; for (int i = 2; i < argc; ++i) f2.add (argv[i]); return resoCmd (f2); }
     if (mode == "hybrid") return hybridCmd (File (argv[2]), File (argv[3]));
     return mapOnly();
