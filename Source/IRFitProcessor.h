@@ -43,6 +43,7 @@ public:
     static constexpr int kNumMacros = 13;
 
     irfit::Macros macros() const;                       // the current knob values
+    irfit::Macros glidedMacrosForTests() const { return glidedMacros(); }
     void setMacros (const irfit::Macros& m);            // message thread (each parameter as one gesture)
     void loadModel (int entry);                         // a library model's knob positions (character / era included); library mode
     ERProcessor& engine() { return *eng; }
@@ -151,6 +152,12 @@ private:
     std::atomic<float>* tailQRaw = nullptr;
     std::atomic<float>* cpuModeRaw = nullptr;
     std::array<float, kNumMacros> seen {};
+    // (1.0.6) the knobs the mapping follows: Pre-Delay .. High Cut glide to the knob (normalised, at most kGlideRate of the
+    // range per second), so a jump (automation steps, a click on the scale) moves the engine like a fast sweep, not at once
+    std::array<float, kNumMacros> glide {}; std::array<juce::RangedAudioParameter*, kNumMacros> macroParam {}; static constexpr float kGlideRate = 1.5f;
+    irfit::Macros glidedMacros() const;
+    bool glideStep (int n);                              // true while a knob is still on its way
+    void glideSnap();
     std::vector<juce::RangedAudioParameter*> dst;       // the engine parameters, in the order map() writes them
     std::vector<float> sent; int mixIdx = -1;
     bool dirty = true, held = false; int since = 1 << 20, sinceSpread = 1 << 20; double sr = 48000;

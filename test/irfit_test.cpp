@@ -113,10 +113,10 @@ static int rt()
         std::cout << "== " << sr << " Hz, block " << bs << std::endl;
         IRFitProcessor p; p.setRateAndBufferSizeDetails (sr, bs); p.prepareToPlay (sr, bs);
         AudioBuffer<float> b (2, bs); MidiBuffer midi; Random rnd (7);
-        long t = 0; float y1 = 0, y2 = 0; int worstAt = 0;          // (continuous across runs: the input and the 2nd difference never restart)
+        long t = 0; float y1 = 0, y2 = 0; int worstAt = 0; std::vector<double> blk;   // (1.0.6) per-block max 2nd diff          // (continuous across runs: the input and the 2nd difference never restart)
         auto run = [&] (int blocks, std::function<float (int)> src, std::function<void (int)> each, float* peak = nullptr, bool* finite = nullptr, double* worstD2 = nullptr, int skip = 0)
         {
-            float pk = 0; bool fin = true; double w = 0;
+            float pk = 0; bool fin = true; double w = 0; blk.clear();
             for (int k = 0; k < blocks; ++k)
             {
                 if (each) each (k);
@@ -128,12 +128,18 @@ static int rt()
                     if (! std::isfinite (y) || ! std::isfinite (yr)) fin = false;
                     pk = std::max (pk, std::max (std::abs (y), std::abs (yr)));
                     const double d2 = std::abs (y - 2 * y1 + y2); y2 = y1; y1 = y; if (k >= skip && d2 > w) { w = d2; worstAt = k; }
+                    if (i == 0) blk.push_back (0); blk.back() = std::max (blk.back(), d2);
                 }
                 t += bs;
             }
             if (peak) *peak = pk; if (finite) *finite = fin; if (worstD2) *worstD2 = w;
         };
         const int sec = (int) (sr / bs);
+        // (1.0.6) a click is a spike against the sound around it: a block's max 2nd difference against the median of the
+        // 12 blocks either side. The max 2nd difference alone grows with a brighter tail or a louder ER (Tone, Early),
+        // which is the knob doing its job, not a click
+        auto spike = [&] (int& at) { double r = 0; for (int k = 12; k + 12 < (int) blk.size(); ++k) { std::vector<double> nb; for (int j = k - 12; j <= k + 12; ++j) if (j != k) nb.push_back (blk[(size_t) j]);
+                                     std::nth_element (nb.begin(), nb.begin() + (long) nb.size() / 2, nb.end()); const double q = blk[(size_t) k] / std::max (1e-12, nb[nb.size() / 2]); if (q > r) { r = q; at = k; } } return r; };
         {   // silence in: silence out (after the tail of nothing)
             float pk = 1; bool fin = false; run (2 * sec, [] (int) { return 0.0f; }, nullptr, &pk, &fin);
             check (fin && pk < 1e-6f, "silence: output peak " + String (pk, 8));
@@ -152,7 +158,7 @@ static int rt()
         {   // clicks: a sine under knob moves vs the same sine with the knobs still (max 2nd difference)
             auto sine = [&] (int i) { return 0.5f * (float) std::sin (2 * MathConstants<double>::pi * 220.0 * i / sr); };
             p.loadModel (40); setM (p, "mix", 50); setM (p, "early", 0);
-            double still = 0; run (3 * sec, sine, nullptr, nullptr, nullptr, &still, sec);
+            double still = 0; run (3 * sec, sine, nullptr, nullptr, nullptr, &still, sec); int sat = 0; const double stillSpike = spike (sat);
             struct Move { const char* name; std::function<void (int)> f; };
             const int N = 3 * sec;
             Move moves[] = {
@@ -167,12 +173,13 @@ static int rt()
                 { "character steps (every 0.5 s)", [&] (int k) { setM (p, "character", (float) ((k / (sec / 2)) % 6)); } },
                 { "program loads (every 0.5 s)", [&] (int k) { if (k % (sec / 2) == 0) p.loadModel ((k / (sec / 2) * 17) % irfit::kNumEntries); } },
             };
-            std::cout << "  sine alone (knobs still): max 2nd diff " << still << std::endl;
+            std::cout << "  sine alone (knobs still): max 2nd diff " << still << ", spike x" << stillSpike << std::endl;
             for (auto& mv : moves)
             {
                 p.loadModel (40); setM (p, "mix", 50); run (sec, sine, nullptr);
                 double w = 0; run (N, sine, mv.f, nullptr, nullptr, &w);
-                check (w < 4 * still, String ("click test, ") + mv.name + ": max 2nd diff " + String (w, 5) + " (x" + String (w / still, 2) + " of still, block " + String (worstAt) + ")");
+                int at = 0; const double sp = spike (at);
+                check (sp < 3.0, String ("click test, ") + mv.name + ": spike x" + String (sp, 2) + " of the blocks around (block " + String (at) + "); max 2nd diff x" + String (w / still, 2) + " of still");
             }
         }
         {   // CPU: 10 s of noise, knobs still, then the same with Decay moving (a mapping push every 10 ms)
@@ -217,6 +224,27 @@ static int serve()
 }
 
 // which engine parameter clicks? a knob move rendered with the mapping applied by hand, one parameter held at a time
+// (1.0.6) the mapped engine parameters, block by block, while a macro sweeps from -> to over 3 s after a jump to "from"
+static int trace (const char* macro, float from, float to)
+{
+    const double sr = 48000; const int bs = 256, N = 3 * (int) (sr / bs);
+    IRFitProcessor p; p.loadModel (40); setM (p, "mix", 50); p.setRateAndBufferSizeDetails (sr, bs); p.prepareToPlay (sr, bs);
+    irfit::Result prev; irfit::map (p.glidedMacrosForTests(), prev);
+    AudioBuffer<float> b (2, bs); MidiBuffer midi; long t = 0; float y1 = 0, y2 = 0;
+    for (int k = 0; k < N; ++k)
+    {
+        setM (p, macro, from + (to - from) * (float) k / N);
+        for (int i = 0; i < bs; ++i) { const float x = 0.5f * (float) std::sin (2 * MathConstants<double>::pi * 220.0 * (double) (t + i) / sr); b.setSample (0, i, x); b.setSample (1, i, x); }
+        t += bs; p.processBlock (b, midi);
+        double w = 0; for (int i = 0; i < bs; ++i) { const float y = b.getSample (0, i); w = std::max (w, (double) std::abs (y - 2 * y1 + y2)); y2 = y1; y1 = y; }
+        irfit::Result r; irfit::map (p.glidedMacrosForTests(), r);
+        String big; for (int i = 0; i < r.n; ++i) { const double d = r.v[i].second - prev.v[i].second; const double rel = std::abs (d) / std::max (1e-3, std::abs ((double) prev.v[i].second));
+                                                      if (rel > 0.02) big << " " << r.v[i].first << " " << String (prev.v[i].second, 3) << "->" << String (r.v[i].second, 3); }
+        std::cout << k << " d2 " << String (w, 5) << big << std::endl; prev = r;
+    }
+    return 0;
+}
+
 static int diag (const char* macro, float from, float to)
 {
     const double sr = 48000; const int bs = 256, N = 3 * (int) (sr / bs);
@@ -227,7 +255,7 @@ static int diag (const char* macro, float from, float to)
         irfit::Result r0; irfit::map (p.macros(), r0);
         for (int k = 0; k < N + 200; ++k)
         {
-            if (k >= 100 && k < 100 + N) setM (p, macro, from + (to - from) * (float) (k - 100) / N);
+            if (k >= 100 && k < 100 + N) setM (p, macro, getenv ("DIAG_JUMP") ? (k == 100 ? from : to) : from + (to - from) * (float) (k - 100) / N);
             irfit::Result r; irfit::map (p.macros(), r);
             for (int i = 0; i < r.n; ++i)
             {
@@ -246,7 +274,7 @@ static int diag (const char* macro, float from, float to)
         AudioBuffer<float> b (2, bs); MidiBuffer midi; long t = 0; float y1 = 0, y2 = 0; double w = 0;
         for (int k = 0; k < N + 200; ++k)
         {
-            if (k >= 100 && k < 100 + N) setM (p, macro, from + (to - from) * (float) (k - 100) / N);
+            if (k >= 100 && k < 100 + N) setM (p, macro, getenv ("DIAG_JUMP") ? (k == 100 ? from : to) : from + (to - from) * (float) (k - 100) / N);
             for (int i = 0; i < bs; ++i) { const float x = 0.5f * (float) std::sin (2 * MathConstants<double>::pi * 220.0 * (double) (t + i) / sr); b.setSample (0, i, x); b.setSample (1, i, x); }
             t += bs; p.processBlock (b, midi);
             for (int i = 0; i < bs; ++i) { const float y = b.getSample (0, i); const double d2 = std::abs (y - 2 * y1 + y2); y2 = y1; y1 = y; if (k > 60 && d2 > w) w = d2; }
@@ -1200,6 +1228,7 @@ int main (int argc, char** argv)
     if (mode == "edtprobe") return edtProbe (File (argv[2]));
     if (mode == "tailcache") return tailCache (File (argv[2]));
     if (mode == "serve") return serve();
+    if (mode == "trace") return trace (argv[2], String (argv[3]).getFloatValue(), String (argv[4]).getFloatValue());
     if (mode == "diag") return diag (argv[2], String (argv[3]).getFloatValue(), String (argv[4]).getFloatValue());
     StringArray flags; for (int i = 3; i < argc; ++i) flags.add (argv[i]);
     if (mode == "convert") return convertCmd (File (argv[2]), flags);

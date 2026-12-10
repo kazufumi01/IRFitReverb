@@ -77,7 +77,7 @@ IRFitProcessor::IRFitProcessor()
             skipParam.push_back (skip);
             baseline.push_back ({ rp, r->load() });
         }
-    for (int i = 0; i < kNumMacros; ++i) { raw[(size_t) i] = apvts.getRawParameterValue (kMacroIds[i]); seen[(size_t) i] = -1e9f; }
+    for (int i = 0; i < kNumMacros; ++i) { raw[(size_t) i] = apvts.getRawParameterValue (kMacroIds[i]); seen[(size_t) i] = -1e9f; macroParam[(size_t) i] = apvts.getParameter (kMacroIds[i]); }
     for (int i = 0; i < kNumHyb; ++i) hRaw[(size_t) i] = apvts.getRawParameterValue (kHybIds[i]);
     tailQRaw = apvts.getRawParameterValue ("tailQuality");
     cpuModeRaw = apvts.getRawParameterValue ("cpuMode");
@@ -113,6 +113,32 @@ irfit::Macros IRFitProcessor::macros() const
     m.character = (int) v (0); m.era = (int) v (1); m.preDelay = v (2); m.decay = v (3); m.size = v (4); m.tone = v (5); m.early = v (6);
     m.buildUp = v (7); m.density = v (8); m.width = v (9); m.lowCut = v (10); m.highCut = v (11); m.mix = v (12);
     return m;
+}
+
+irfit::Macros IRFitProcessor::glidedMacros() const
+{
+    auto m = macros();
+    auto v = [this] (int i) { auto* p = macroParam[(size_t) i]; return p != nullptr ? p->convertFrom0to1 (glide[(size_t) i]) : 0.0f; };
+    m.preDelay = v (2); m.decay = v (3); m.size = v (4); m.tone = v (5); m.early = v (6);
+    m.buildUp = v (7); m.density = v (8); m.width = v (9); m.lowCut = v (10); m.highCut = v (11);
+    return m;
+}
+
+void IRFitProcessor::glideSnap()
+{
+    for (int i = 2; i <= 11; ++i) if (auto* p = macroParam[(size_t) i]) glide[(size_t) i] = p->convertTo0to1 (raw[(size_t) i]->load());
+}
+
+bool IRFitProcessor::glideStep (int n)
+{
+    const float step = kGlideRate * (float) (n / sr); bool moving = false;
+    for (int i = 2; i <= 11; ++i)
+        if (auto* p = macroParam[(size_t) i])
+        {
+            const float to = p->convertTo0to1 (raw[(size_t) i]->load()); float& g = glide[(size_t) i];
+            if (g != to) { g = std::abs (to - g) <= step ? to : g + (to > g ? step : -step); moving = true; }
+        }
+    return moving;
 }
 
 void IRFitProcessor::setMacros (const irfit::Macros& m)
@@ -251,7 +277,7 @@ irfit::Feat IRFitProcessor::targetFor (const irfit::Macros& m) const
 void IRFitProcessor::push()
 {
     held = false;
-    irfit::map (macros(), res, trim(), audioCore.active ? &audioCore : nullptr);
+    irfit::map (glidedMacros(), res, trim(), audioCore.active ? &audioCore : nullptr);
     jassert (res.n == (int) dst.size());
     const bool spreadOk = sinceSpread >= (int) (0.06 * sr); bool spreadSent = false;
     for (int i = 0; i < res.n && i < (int) dst.size(); ++i)
@@ -274,6 +300,7 @@ void IRFitProcessor::pushNow (bool instant)
         if (coreVersion.load() != coreSeen) { audioCore = pendCore; post.setTarget (pendPost, true); coreSeen = coreVersion.load(); std::fill (sent.begin(), sent.end(), std::numeric_limits<float>::quiet_NaN()); }
     }
     for (int i = 0; i < kNumMacros; ++i) seen[(size_t) i] = raw[(size_t) i]->load();
+    glideSnap();
     sinceSpread = 1 << 20; push(); dirty = held; since = 0;
     if (instant) eng->snapReq = true;
 }
@@ -388,10 +415,11 @@ void IRFitProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         }
     }
     if (const int tv = trimVersion.load(); tv != trimSeen) { trimSeen = tv; dirty = true; }
+    if (glideStep (n)) dirty = true;
     since += n; sinceSpread += n; sinceDelayKnob = std::min (sinceDelayKnob + n, 1 << 30);
     if (charChanged)
     {   // (0.2.1) another character / era: at once, no morph (the tail starts anew, the ER swaps while silent)
-        sinceSpread = 1 << 20; push(); dirty = held; since = 0; sinceDelayKnob = 1 << 30;
+        glideSnap(); sinceSpread = 1 << 20; push(); dirty = held; since = 0; sinceDelayKnob = 1 << 30;
         eng->snapReq = true; eng->requestTransition (true);
     }
     if (dirty && since >= (int) (pushMs * 0.001 * sr)) { push(); dirty = held; since = 0; }       // (a held build-up change goes in a later block)
