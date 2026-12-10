@@ -326,11 +326,11 @@ public:
             {
                 float* y = yk[k].data();
                 if (F[k] == nullptr) { std::copy (x + p, x + p + m, y); continue; }
-                const float* __restrict__ a1 = o1[k].data() + i1; const float* __restrict__ a2 = o2[k].data() + i2;
-                float* __restrict__ yr = y;
+                const float* __restrict a1 = o1[k].data() + i1; const float* __restrict a2 = o2[k].data() + i2;
+                float* __restrict yr = y;
                 for (int i = 0; i < m; ++i) yr[i] = a1[i] + a2[i];
                 const auto& h = F[k]->head;
-                for (int q = 0; q < kHead; ++q) { const float g = h[(size_t) q]; const float* __restrict__ src = lx + kHead - 1 - q; for (int i = 0; i < m; ++i) yr[i] += g * src[i]; }
+                for (int q = 0; q < kHead; ++q) { const float g = h[(size_t) q]; const float* __restrict src = lx + kHead - 1 - q; for (int i = 0; i < m; ++i) yr[i] += g * src[i]; }
             }
             for (int i = 0; i < m; ++i)
             {
@@ -368,11 +368,11 @@ private:
         oZero[s - 1][k] = false;
         const auto& H = s == 1 ? f->H1 : f->H2;
         std::fill (y.begin(), y.end(), 0.0f);
-        float* __restrict__ yp = y.data();
+        float* __restrict yp = y.data();
         for (int q = 1; q <= K; ++q)
         {
             const long long xb = blk + 1 - q; if (xb < 0) break;
-            const float* __restrict__ xp = X.data() + (xb % nmax) * 2 * (P + 1); const float* __restrict__ hp = H.data() + (size_t) (q - 1) * 2 * (P + 1);
+            const float* __restrict xp = X.data() + (xb % nmax) * 2 * (P + 1); const float* __restrict hp = H.data() + (size_t) (q - 1) * 2 * (P + 1);
             for (int j = 0; j <= P; ++j)
             {
                 const float ar = xp[2 * j], ai = xp[2 * j + 1], br = hp[2 * j], bi = hp[2 * j + 1];
@@ -815,8 +815,8 @@ public:
                 for (int c = 0; c < 2; ++c)
                     for (int k = 0; k < 4; ++k)
                     {
-                        float* __restrict__ b = apBuf[c][k].data(); int p = apPos[c][k]; const int len = apLen[c][k];
-                        float* __restrict__ x = diffIn[c];
+                        float* __restrict b = apBuf[c][k].data(); int p = apPos[c][k]; const int len = apLen[c][k];
+                        float* __restrict x = diffIn[c];
                         for (int s = 0; s < kSub; ++s)
                         {
                             const float d = b[p], v = x[s] + apGc * d;
@@ -851,8 +851,8 @@ public:
                     for (int g = 0; g < nGrp; ++g)
                     {
                         const int i0g = g * 4;
-                        const float* __restrict__ b0 = bPtr[i0g + 0]; const float* __restrict__ b1 = bPtr[i0g + 1];
-                        const float* __restrict__ b2 = bPtr[i0g + 2]; const float* __restrict__ b3 = bPtr[i0g + 3];
+                        const float* __restrict b0 = bPtr[i0g + 0]; const float* __restrict b1 = bPtr[i0g + 1];
+                        const float* __restrict b2 = bPtr[i0g + 2]; const float* __restrict b3 = bPtr[i0g + 3];
                         const __m128d curLo = _mm_loadu_pd (cur + i0g), curHi = _mm_loadu_pd (cur + i0g + 2);
                         const __m128d vModD = _mm_set1_pd ((double) modScale), vOneD = _mm_set1_pd (1.0);
                         __m128 vPh  = _mm_loadu_ps (ph + i0g);
@@ -900,7 +900,7 @@ public:
                             for (int lane = 0; lane < 4; ++lane)
                             {
                                 const int i = i0g + lane;
-                                float* __restrict__ lb = lapBuf[(size_t) i].data(); int lp = lapPos[i]; const int llen = lapLen[i];
+                                float* __restrict lb = lapBuf[(size_t) i].data(); int lp = lapPos[i]; const int llen = lapLen[i];
                                 for (int s = 0; s < kSub; ++s)
                                 {
                                     const float dl = lb[lp], v = gblk[g][s][lane] + kLapG * dl;
@@ -915,7 +915,7 @@ public:
                 for (int i = 0; i < nLines; ++i)
                 {
                     const int g = i >> 2, lane = i & 3;
-                    const float* __restrict__ b = bPtr[i];
+                    const float* __restrict b = bPtr[i];
                     float phi = ph[i], phi2 = ph2[i];
                     const float r1 = rate[i], r2 = rate2[i];
                     int ws = w;
@@ -942,7 +942,7 @@ public:
                     ph[i] = phi; ph2[i] = phi2;
                     if (d4)
                     {
-                        float* __restrict__ lb = lapBuf[(size_t) i].data(); int lp = lapPos[i]; const int llen = lapLen[i];
+                        float* __restrict lb = lapBuf[(size_t) i].data(); int lp = lapPos[i]; const int llen = lapLen[i];
                         for (int s = 0; s < kSub; ++s)
                         {
                             const float dl = lb[lp], v = gblk[g][s][lane] + kLapG * dl;

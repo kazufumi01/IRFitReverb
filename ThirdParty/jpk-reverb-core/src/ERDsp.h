@@ -318,14 +318,14 @@ public:
         if (depth <= 0.0f && fade == 0)
         {   // fast path: no Wander, no tap cross-fade -> write block first, then outer loop over taps (sequential reads, register state)
             const int w0 = w, msk = mask;
-            float* __restrict__ L = line.data();
+            float* __restrict L = line.data();
             for (int i = 0; i < n; ++i)
             {
                 L[w] = in[i];
                 if (pdOut != nullptr) pdOut[i] = rd (pdSamples);
                 w = (w + 1) & msk;
             }
-            float* __restrict__ oL = outL; float* __restrict__ oR = outR;
+            float* __restrict oL = outL; float* __restrict oR = outR;
             int t = 0;
 #if defined(__SSE2__)
             for (; t + 4 <= nCur; t += 4)

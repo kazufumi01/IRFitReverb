@@ -163,7 +163,7 @@ public:
         {
             const int m = std::min (32, n - i0);
             if (gliding) glide (m);
-            float* __restrict__ l = L + i0; float* __restrict__ r = R + i0;
+            float* __restrict l = L + i0; float* __restrict r = R + i0;
             if (sideOn)
                 for (int i = 0; i < m; ++i)
                 {
