@@ -265,7 +265,17 @@ static int diag (const char* macro, float from, float to)
 // ---------------------------------------------------------------------------------------------------------------------
 static fit::Metrics targetOf (const File& f, double& lenS)
 {
-    std::vector<float> tL, tR; fit::loadTarget (f, fit::pairOf (f), tL, tR);
+    // (1.0.3) the target as the converter fits it: through prepareStereoIR (a 4-channel true-stereo IR folded to
+    // L = LL + RL, R = LR + RR, an _L / _R pair joined). Before, a 4-channel file was scored on its first two channels only
+    // (LL, LR), a different target than the one fitted and played: "product" looked worse than "result" for those files.
+    std::vector<float> tL, tR;
+    if (std::getenv ("IRFIT_TARGET_OLD") != nullptr) fit::loadTarget (f, fit::pairOf (f), tL, tR);
+    else
+    {
+        TemporaryFile tmp (".wav"); String nm;
+        if (irfit::prepareStereoIR (f, tmp.getFile(), nm).isNotEmpty()) fit::loadTarget (f, fit::pairOf (f), tL, tR);
+        else fit::loadTarget (tmp.getFile(), {}, tL, tR);
+    }
     lenS = jlimit (0.5, 8.0, tL.size() / fit::kSR + 0.2);
     return fit::measure (tL.data(), tR.data(), (int) tL.size());
 }
@@ -1106,6 +1116,80 @@ static int dawIrTest()
     return worst > 0.999 ? 0 : 1;
 }
 
+// pdiff <ir> <preset.xml>: a converted model rendered as the converter fits it (a fresh engine, the values as an override)
+//  against the product's playback (renderWetIR), and the steps between them
+static int pdiffCmd (const File& ir, const File& xml)
+{
+    irfit::UserModel M; { auto x = parseXML (xml); auto* e = x ? (x->hasTagName ("MODEL") ? x.get() : x->getChildByName ("MODEL")) : nullptr; if (! e || ! irfit::modelFromXml (*e, M)) { std::cout << "no model" << std::endl; return 1; } }
+    double lenS = 0; const auto tm = targetOf (ir, lenS);
+    fit::Values v; for (auto& kv : M.eng) v[kv.first.toStdString()] = kv.second;
+    auto score = [&] (const char* what, const AudioBuffer<float>& b)
+    {
+        const auto m = fit::measure (b.getReadPointer (0), b.getReadPointer (1), b.getNumSamples()); fit::Parts pp; const double s = fit::compare (tm, m, &pp);
+        double e = 0; for (int c = 0; c < 2; ++c) for (int i = 0; i < b.getNumSamples(); ++i) e += 0.5 * (double) b.getSample (c, i) * b.getSample (c, i);
+        std::cout << String (what).paddedRight (' ', 34) << String (s, 2).paddedLeft (' ', 7) << " | " << irfit::partsText (pp) << " | n " << b.getNumSamples() << " E " << String (10 * std::log10 (e + 1e-30), 2) << " dB" << std::endl;
+        if (std::getenv ("PDIFF_EDT")) { std::cout << "    edt"; for (auto x : m.edt) std::cout << " " << String (x, 3); std::cout << " | IR"; for (auto x : tm.edt) std::cout << " " << String (x, 3); std::cout << std::endl; }
+    };
+    auto fitRender = [&] (ERProcessor& e, const fit::Values* ov, AudioBuffer<float>& b, const irfit::PostSettings& ps)
+    {
+        ERProcessor::tlOverride = ov; ERProcessor::tlMaxLenS = lenS;
+        ERProcessor::ExportOpts o; o.sr = fit::kSR; o.bits = 32; o.tail = true; o.normalize = false; double g = 0; e.renderIR (o, b, g);
+        ERProcessor::tlOverride = nullptr; ERProcessor::tlMaxLenS = 0;
+        irfit::Post::apply (ps, b.getWritePointer (0), b.getWritePointer (1), b.getNumSamples());
+    };
+    {   // 1. as the converter: a fresh engine, the values as an override
+        ERProcessor e; e.flatBuildUp = true; e.setRateAndBufferSizeDetails (48000, 256); e.prepareToPlay (48000, 256); e.fitParallel = true;
+        AudioBuffer<float> b; fitRender (e, &v, b, M.post); score ("fit engine + override", b);
+        AudioBuffer<float> b2; fitRender (e, &v, b2, irfit::PostSettings()); score ("fit engine + override, no post", b2);
+    }
+    IRFitProcessor p; p.activateModel (M, true); p.pushNow();
+    { AudioBuffer<float> b; p.renderWetIR (b, lenS); score ("product renderWetIR", b); }
+    { AudioBuffer<float> b; fitRender (p.engine(), &v, b, M.post); score ("product engine + override", b); }
+    { AudioBuffer<float> b; fitRender (p.engine(), nullptr, b, M.post); score ("product engine, raw, model post", b); }
+    {   // a fresh engine, the values written as parameters
+        ERProcessor e; e.flatBuildUp = true; e.setRateAndBufferSizeDetails (48000, 256); e.prepareToPlay (48000, 256);
+        for (auto& kv : v) e.setParam (kv.first.c_str(), kv.second);
+        AudioBuffer<float> b; fitRender (e, nullptr, b, M.post); score ("fresh engine, params set", b);
+    }
+    // which values differ between the product engine and the model?
+    int nd = 0;
+    for (auto* q : p.engine().getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+    {
+        const auto id = rp->getParameterID().toStdString(); auto it = v.find (id);
+        const float a = p.engine().value (id.c_str());
+        if (it == v.end()) { if (nd++ < 40) std::cout << "  not in the model: " << id << " = " << a << std::endl; continue; }
+        if (std::abs (a - it->second) > 1e-4f * std::max (1.0f, std::abs (it->second)) && nd++ < 40) std::cout << "  diff " << id << ": product " << a << " model " << it->second << std::endl;
+    }
+    return 0;
+}
+
+// rescore <list.txt> <Converted folder> <out.csv>: the saved converted models (no conversion) played by the product and
+//  scored against the target; rows "product" (the converter's target) and "product-old" (the first two channels only)
+static int rescoreCmd (const File& list, const File& dir, const File& out)
+{
+    StringArray lines; lines.addLines (list.loadFileAsString()); lines.removeEmptyStrings();
+    std::ofstream csv (out.getFullPathName().toStdString(), std::ios::app);
+    auto partsCsv = [] (const fit::Parts& q) { return String (q.t30 * 5, 3) + "," + String (q.edt * 8, 3) + "," + String (q.c80 * 1.5, 3) + "," + String (q.env * 2, 3) + "," + String (q.specL, 3) + "," + String (q.specE, 3) + "," + String (q.iacc, 3) + "," + String (q.ned, 3); };
+    for (auto& l : lines)
+    {
+        const auto tag = l.upToFirstOccurrenceOf ("\t", false, false); const File ir (l.fromFirstOccurrenceOf ("\t", false, false));
+        const auto xml = dir.getChildFile (fit::pairName (ir) + ".xml");
+        irfit::UserModel M; { auto x = parseXML (xml); auto* e = x ? (x->hasTagName ("MODEL") ? x.get() : x->getChildByName ("MODEL")) : nullptr; if (! e || ! irfit::modelFromXml (*e, M)) { std::cout << "no model " << xml.getFullPathName() << std::endl; continue; } }
+        IRFitProcessor p; p.activateModel (M, true); p.pushNow();
+        for (bool old : { false, true })
+        {
+            double lenS = 0; fit::Metrics tm;
+            if (old) { std::vector<float> tL, tR; fit::loadTarget (ir, fit::pairOf (ir), tL, tR); lenS = jlimit (0.5, 8.0, tL.size() / fit::kSR + 0.2); tm = fit::measure (tL.data(), tR.data(), (int) tL.size()); }
+            else tm = targetOf (ir, lenS);
+            fit::Parts pp; const double s = productScore (p, tm, lenS, &pp);
+            csv << tag << ",\"" << ir.getFileName() << "\"," << (old ? "product-old" : "product") << "," << s << "," << partsCsv (pp) << ",0,0\n";
+            std::cout << tag << " " << ir.getFileName() << (old ? " old " : " new ") << String (s, 2) << std::endl;
+        }
+        csv.flush();
+    }
+    return 0;
+}
+
 int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI init;
@@ -1119,6 +1203,8 @@ int main (int argc, char** argv)
     if (mode == "diag") return diag (argv[2], String (argv[3]).getFloatValue(), String (argv[4]).getFloatValue());
     StringArray flags; for (int i = 3; i < argc; ++i) flags.add (argv[i]);
     if (mode == "convert") return convertCmd (File (argv[2]), flags);
+    if (mode == "pdiff") return pdiffCmd (File (argv[2]), File (argv[3]));
+    if (mode == "rescore") return rescoreCmd (File (argv[2]), File (argv[3]), File (argv[4]));
     if (mode == "convset") { StringArray f2; for (int i = 4; i < argc; ++i) f2.add (argv[i]); return convSet (File (argv[2]), File (argv[3]), f2); }
     if (mode == "polish")
     {   // polish <list.txt (row<TAB>path)> <params.csv> <out.csv> [flags]

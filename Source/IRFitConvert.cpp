@@ -69,6 +69,10 @@ juce::String prepareStereoIR (const juce::File& in, const juce::File& outWav, ju
 // ---------------------------------------------------------------------------------------------------------------------
 namespace
 {
+// (1.0.3) the decay Gauss-Newton: iterations (IRFIT_DGN overrides; 0 = off) and whether the initial decay is in it
+int dgnIters() { static const int n = std::getenv ("IRFIT_DGN") ? std::atoi (std::getenv ("IRFIT_DGN")) : 4; return n; }
+bool dgnEdt() { static const bool b = std::getenv ("IRFIT_DGN_EDT") ? std::atoi (std::getenv ("IRFIT_DGN_EDT")) != 0 : true; return b; }
+
 struct Eval { fit::Metrics m; fit::Parts parts; double score = 1e30, on30 = 0; std::vector<float> L, R; };
 
 double onsetMs (const float* L, const float* R, int n, double db)
@@ -222,7 +226,7 @@ struct Polisher
         return r;
     }
 
-    struct GnP { const char* id; double h, lo, hi; };
+    struct GnP { const char* id; double h, lo, hi; std::string key = {}; std::string name() const { return key.empty() ? std::string (id) : key; } };
     // one damped Gauss-Newton step from (v, cur); returns true and replaces them when the score improved
     bool gnStep (fit::Values& v, Eval& cur, const std::vector<GnP>& ps, const PostSettings& post, double lam = 0.3, double maxSteps = 3.0)
     {
@@ -231,9 +235,9 @@ struct Polisher
         for (size_t j = 0; j < P; ++j)
         {
             if (stop.load()) return false;
-            const auto& p = ps[j]; fit::Values w = v; const double x0 = v[p.id];
-            double x = x0 + p.h <= p.hi ? x0 + p.h : x0 - p.h; w[p.id] = (float) x; clampAll (w);
-            const double hh = w[p.id] - x0; if (std::abs (hh) < 1e-9) { J[j].assign (R, 0.0); continue; }
+            const auto& p = ps[j]; const auto pid = p.name(); fit::Values w = v; const double x0 = v[pid];
+            double x = x0 + p.h <= p.hi ? x0 + p.h : x0 - p.h; w[pid] = (float) x; clampAll (w);
+            const double hh = w[pid] - x0; if (std::abs (hh) < 1e-9) { J[j].assign (R, 0.0); continue; }
             const auto e = eval (w, post); const auto r = resid (e.m);
             J[j].assign (R, 0.0); for (size_t i = 0; i < R && i < r.size(); ++i) J[j][i] = (r[i] - e0[i]) / (hh / p.h);
         }
@@ -254,7 +258,7 @@ struct Polisher
         {
             if (stop.load()) return false;
             fit::Values w = v;
-            for (size_t j = 0; j < P; ++j) { const auto& p = ps[j]; w[p.id] = (float) std::clamp (v[p.id] + s * d[j] * p.h, p.lo, p.hi); }
+            for (size_t j = 0; j < P; ++j) { const auto& p = ps[j]; const auto pid = p.name(); w[pid] = (float) std::clamp (v[pid] + s * d[j] * p.h, p.lo, p.hi); }
             clampAll (w);
             auto e = eval (w, post);
             if (e.score < cur.score) { v = w; cur = std::move (e); return true; }
@@ -448,7 +452,7 @@ void Converter::polishRun (fit::Values v)
     const double tOn30 = onsetMs (tL.data(), tR.data(), (int) tL.size(), 30);
     const double lenS = juce::jlimit (0.5, 8.0, tL.size() / fit::kSR + 0.2);
     Polisher P (*fitEng, tm, tOn30, lenS, stop);
-    const int expect = opts.polish ? 40 : 6;
+    const int expect = opts.polish ? (dgnIters() > 0 ? 90 : 40) : 6;           // (1.0.3: + the decay Gauss-Newton, ~50 renders)
     P.onRender = [this, &P, expect] { progress = 0.85f + 0.14f * std::min (1.0f, P.renders / (float) expect); };
     v["autoLvl"] = 0; P.clampAll (v);
     PostSettings post;
@@ -600,6 +604,28 @@ void Converter::polishRun (fit::Values v)
             }
             addStage ("early-taps", best, P.renders);
         }
+    }
+    if (opts.polish && ! stop.load() && dgnIters() > 0)
+    {   // (1.0.3) the decay curve by Gauss-Newton on the whole score, with the post stage (EQ, width, taps) in: the five RT
+        // points (rtM) and the initial-decay points (tEd, tEdr). The rules above aim them per fixed octave groups; the points
+        // sit at the fitted frequencies (rtF), so a band between two points was left off (short rooms: EDT 10 - 16 %)
+        setText ("Correction loop: decay per band");
+        for (int g = 0; g < dgnIters() && ! stop.load(); ++g)
+        {
+            std::vector<Polisher::GnP> ps;
+            for (int j = 1; j <= 5; ++j)
+            {
+                const auto id = "rtM" + std::to_string (j); const double x = bestV[id];
+                ps.push_back ({ nullptr, std::max (0.01, 0.05 * x), 0.05, 20.0 }); ps.back().key = id;
+            }
+            if (dgnEdt())
+            {
+                for (int j = 1; j <= 5; ++j) { ps.push_back ({ nullptr, 5, 40, 130 }); ps.back().key = "tEd" + std::to_string (j); }
+                ps.push_back ({ nullptr, 4, 40, 100 }); ps.back().key = "tEdr";
+            }
+            if (! P.gnStep (bestV, best, ps, post)) break;
+        }
+        addStage ("decay-gn", best, P.renders);
     }
     if (stop.load()) return;
     // the level: the shape is matched, the loudness goes to the plug-in's reference (as the Lab's fit does)
