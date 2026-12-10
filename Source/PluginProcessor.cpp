@@ -270,7 +270,6 @@ rv::TailSettings ERProcessor::tailSettings (double) const
     t.flatSpread = flatBuildUp;
     t.dense = tailDense.load (std::memory_order_relaxed);
     t.smoothDecay = t.dense != 0;                       // (core 0.2.5) the Dense tail: no octave-spaced ripple in the decay
-    t.attack = t.dense != 0 ? 1.6 : 0.0; t.attackRiseMs = 10.0;   // (core 0.2.7) the Dense tail: a firm onset, faded in over 10 ms
     t.cpuMode = cpuMode.load (std::memory_order_relaxed);
     t.spreadMs = value ("tSpread"); t.shape = value ("tShape") / 100.0; t.bassWidth = value ("tBassW") / 100.0; t.fill = value ("tFill") / 100.0; t.spreadHi = value ("tSpreadHi") / 100.0;
     if (t.cpuMode == 0 && tailDual())
