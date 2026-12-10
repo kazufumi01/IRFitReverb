@@ -9,7 +9,10 @@
 #include <complex>
 #include <thread>
 #include <cfenv>
-#if defined(__SSE2__)
+#if ! defined(JPK_SSE2) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+  #define JPK_SSE2 1   // MSVC does not define __SSE2__ (0.2.11)
+#endif
+#if defined(JPK_SSE2)
   #include <emmintrin.h>
 #elif defined(__ARM_NEON)
   #include <arm_neon.h>
@@ -826,7 +829,7 @@ public:
                         apPos[c][k] = p;
                     }
                 // 2. Read 16 delay lines (+ optional in-loop allpass) in 4-wide SIMD groups
-#if defined(__SSE2__)
+#if defined(JPK_SSE2)
                 {
                     const __m128 vTwoPi = _mm_set1_ps ((float) (2 * kPi));
                     const __m128 vPi    = _mm_set1_ps ((float) kPi);
@@ -959,7 +962,7 @@ public:
                     for (int k = 0; k < nB; ++k)
                     {
                         auto& bd = b4[g][k];
-#if defined(__SSE2__)
+#if defined(JPK_SSE2)
                         const __m128 b0 = _mm_load_ps (bd.b0), b1 = _mm_load_ps (bd.b1), b2 = _mm_load_ps (bd.b2);
                         const __m128 a1 = _mm_load_ps (bd.a1), a2 = _mm_load_ps (bd.a2);
                         __m128 z1 = _mm_load_ps (bd.z1), z2 = _mm_load_ps (bd.z2);
@@ -1003,7 +1006,7 @@ public:
                 for (int s = 0; s < kSub; ++s)
                 {
                     alignas (16) float y[N];
-#if defined(__SSE2__)
+#if defined(JPK_SSE2)
                     __m128 v0 = _mm_load_ps (gblk[0][s]), v1 = _mm_load_ps (gblk[1][s]);
                     __m128 v2 = nGrp > 2 ? _mm_load_ps (gblk[2][s]) : _mm_setzero_ps();
                     __m128 v3 = nGrp > 2 ? _mm_load_ps (gblk[3][s]) : _mm_setzero_ps();
@@ -1134,7 +1137,7 @@ public:
                     y[i] = d - kLapG * v;
                 }
             // absorption: 4-wide SIMD across nGrp groups (8 or 16 lines)
-#if defined(__SSE2__)
+#if defined(JPK_SSE2)
             __m128 v0 = _mm_load_ps (y + 0), v1 = _mm_load_ps (y + 4);
             __m128 v2 = nGrp > 2 ? _mm_load_ps (y + 8) : _mm_setzero_ps();
             __m128 v3 = nGrp > 2 ? _mm_load_ps (y + 12) : _mm_setzero_ps();
@@ -1209,7 +1212,7 @@ public:
                 oL = oL * (1.0f - 0.35f * fillCur) + fL * 0.45f * fillCur; oR = oR * (1.0f - 0.35f * fillCur) + fR * 0.45f * fillCur;
             }
             // Hadamard 8 / 16 (orthonormal: / sqrt(N))
-#if defined(__SSE2__)
+#if defined(JPK_SSE2)
             {
                 const __m128 s1 = _mm_setr_ps (1.0f, -1.0f, 1.0f, -1.0f);
                 const __m128 s2 = _mm_setr_ps (1.0f, 1.0f, -1.0f, -1.0f);

@@ -4,7 +4,10 @@
 // Copyright (c) 2026 Johan Plus Kei. All rights reserved.
 #include "ERCore.h"
 #include <juce_dsp/juce_dsp.h>
-#if defined(__SSE2__)
+#if ! defined(JPK_SSE2) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+  #define JPK_SSE2 1   // MSVC does not define __SSE2__ (0.2.11)
+#endif
+#if defined(JPK_SSE2)
   #include <emmintrin.h>
 #elif defined(__ARM_NEON)
   #include <arm_neon.h>
@@ -327,7 +330,7 @@ public:
             }
             float* __restrict oL = outL; float* __restrict oR = outR;
             int t = 0;
-#if defined(__SSE2__)
+#if defined(JPK_SSE2)
             for (; t + 4 <= nCur; t += 4)
             {
                 auto& p0 = cur[(size_t) (t + 0)]; auto& p1 = cur[(size_t) (t + 1)];
