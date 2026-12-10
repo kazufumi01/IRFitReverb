@@ -196,6 +196,19 @@ struct TailSettings
     // core 0.2.4: CPU mode (0 = Full / default, 1 = Light: single FDN + 3-band absorption + unsplit build-up,
     // 2 = Eco: Light + 8-line FDN + sparse velvet build-up + capped ER taps)
     int cpuMode = 0;
+    // core 0.2.5: wider absorption bells in the Hall FDN (Q 0.6 instead of 0.92). The reverb time between the band centres goes
+    // from up to +4 % (+9 % above 4 kHz) too long to within +0.4 % (+1.2 %): octave-spaced resonances in the late tail go away.
+    // Same CPU. false = the original. (cpuMode >= 1 uses shelves and is not affected; plate / spring / ambient are not affected.)
+    // Switching it on a ringing tail re-makes the filters at once: switch it together with an engine fade.
+    bool smoothDecay = false;
+    // core 0.2.6: attack: a short burst of reflections (0.8 .. 30 ms) from the input straight to the output, so a hit starts at
+    // once instead of fading in with the tail (the Dense size floor starts the FDN ~27 ms late at RT 2 s). The value is the
+    // burst's gain (L2 of its taps) at Size 37 ms / RT 2 s; (0.2.9) it follows the tail's level at other sizes and reverb
+    // times. Different taps per side. 0 = off = the original.
+    double attack = 0;
+    // core 0.2.7: the burst fades in over attackRiseMs (amplitude linear), then stays nearly level (-4 dB) to 30 ms.
+    // A change re-makes the taps at once (set it with the rest of a preset, not while sound is ringing).
+    double attackRiseMs = 10;
 };
 inline int& tailDenseOverride() { static int v = -1; return v; }   // (tests / lab) >= 0 forces TailSettings::dense
 
@@ -565,8 +578,7 @@ public:
     static constexpr double kMaxMs = 2500;                     // the delay lines can be seconds long (for the ambient engine later)
     void prepare (double sampleRate, double maxMs = kMaxMs)
     {
-        sr = sampleRate; geq.prepare (sr);
-        for (int k = 0; k < kBands; ++k) { const double w = 2 * kPi * std::min (bandFc (k), sr * 0.49) / sr; pkC[k] = std::cos (w); pkAl[k] = std::sin (w) / (2 * geq.q); }
+        sr = sampleRate; prepareBells();
         size_t len = 1; while ((double) len < maxMs * sr / 1000.0 + 8) len <<= 1;
         mask = (int) len - 1;
         for (auto& b : buf) b.assign (len, 0.0f);
@@ -584,6 +596,12 @@ public:
         for (auto& b : lapBuf) std::fill (b.begin(), b.end(), 0.0f); for (auto& p : lapPos) p = 0;
         w = 0; inGain = freezeIn ? 0.0f : 1.0f;
     }
+    static constexpr double kBellQ = 0.92, kSmoothQ = 0.6;
+    void prepareBells()
+    {
+        geq.prepare (sr);
+        for (int k = 0; k < kBands; ++k) { const double w = 2 * kPi * std::min (bandFc (k), sr * 0.49) / sr; pkC[k] = std::cos (w); pkAl[k] = std::sin (w) / (2 * geq.q); }
+    }
     // control rate (when the settings change)
     void setup (const TailSettings& t, bool instant = false)
     {
@@ -596,6 +614,9 @@ public:
         dense = tailDenseOverride() >= 0 ? tailDenseOverride() : t.dense;
         cpuMode = std::clamp (t.cpuMode, 0, 2);
         const int nLines = cpuMode >= 2 ? 8 : N;
+        const double wantQ = t.smoothDecay ? kSmoothQ : kBellQ;
+        const bool qChanged = geq.q != wantQ;
+        if (qChanged) { geq.q = wantQ; geq.sr = 0; prepareBells(); instant = true; }
         // (dense & 16) size floor: the loop's total delay sets the modal density; a short loop with a long decay rings (metallic).
         // the longest line is kept >= 30 ms per second of mid reverb time (2 s -> 60 ms)
         double sizeMs = t.sizeMs;
@@ -817,13 +838,13 @@ public:
                     const __m128 vTwo   = _mm_set1_ps (2.0f);
                     const __m128 vHalf  = _mm_set1_ps (0.5f);
                     const __m128 vSixth = _mm_set1_ps (1.0f / 6.0f);
-                    const __m128 vModS  = _mm_set1_ps (modScale);
-                    const __m128 vW1    = _mm_set1_ps (0.65f * kWaveG);
-                    const __m128 vW2    = _mm_set1_ps (0.35f * kWaveG);
+                    const __m128 vW1    = _mm_set1_ps (0.65f);
+                    const __m128 vW2    = _mm_set1_ps (0.35f);
+                    const __m128 vWG    = _mm_set1_ps (kWaveG);
                     auto fastSin4 = [&] (__m128 x)
                     {
                         const __m128 ax = _mm_and_ps (x, vAbsM);
-                        const __m128 y  = _mm_add_ps (_mm_mul_ps (vB, x), _mm_mul_ps (vC, _mm_mul_ps (x, ax)));
+                        const __m128 y  = _mm_add_ps (_mm_mul_ps (vB, x), _mm_mul_ps (_mm_mul_ps (vC, x), ax));   // (0.2.8) the order of fastSin
                         const __m128 ay = _mm_and_ps (y, vAbsM);
                         return _mm_add_ps (_mm_mul_ps (vP, _mm_sub_ps (_mm_mul_ps (y, ay), y)), y);
                     };
@@ -832,9 +853,8 @@ public:
                         const int i0g = g * 4;
                         const float* __restrict__ b0 = bPtr[i0g + 0]; const float* __restrict__ b1 = bPtr[i0g + 1];
                         const float* __restrict__ b2 = bPtr[i0g + 2]; const float* __restrict__ b3 = bPtr[i0g + 3];
-                        const int bd0 = (int) cur[i0g + 0] - 2, bd1 = (int) cur[i0g + 1] - 2, bd2 = (int) cur[i0g + 2] - 2, bd3 = (int) cur[i0g + 3] - 2;
-                        const __m128 vBaseFr = _mm_setr_ps ((float) (cur[i0g + 0] - bd0), (float) (cur[i0g + 1] - bd1),
-                                                            (float) (cur[i0g + 2] - bd2), (float) (cur[i0g + 3] - bd3));
+                        const __m128d curLo = _mm_loadu_pd (cur + i0g), curHi = _mm_loadu_pd (cur + i0g + 2);
+                        const __m128d vModD = _mm_set1_pd ((double) modScale), vOneD = _mm_set1_pd (1.0);
                         __m128 vPh  = _mm_loadu_ps (ph + i0g);
                         __m128 vPh2 = _mm_loadu_ps (ph2 + i0g);
                         const __m128 vR1 = _mm_loadu_ps (rate + i0g);
@@ -842,33 +862,34 @@ public:
                         int ws = w;
                         for (int s = 0; s < kSub; ++s)
                         {
-                            __m128 dOff = vBaseFr;
+                            vPh = _mm_add_ps (vPh, vR1);
+                            vPh = _mm_sub_ps (vPh, _mm_and_ps (_mm_cmpgt_ps (vPh, vTwoPi), vTwoPi));
+                            if (d32)
+                            {
+                                vPh2 = _mm_add_ps (vPh2, vR2);
+                                vPh2 = _mm_sub_ps (vPh2, _mm_and_ps (_mm_cmpgt_ps (vPh2, vTwoPi), vTwoPi));
+                            }
+                            __m128d dLo = curLo, dHi = curHi;
                             if (doMod)
                             {
-                                vPh = _mm_add_ps (vPh, vR1);
-                                vPh = _mm_sub_ps (vPh, _mm_and_ps (_mm_cmpgt_ps (vPh, vTwoPi), vTwoPi));
                                 __m128 wave = fastSin4 (_mm_sub_ps (vPh, vPi));
-                                if (d32)
-                                {
-                                    vPh2 = _mm_add_ps (vPh2, vR2);
-                                    vPh2 = _mm_sub_ps (vPh2, _mm_and_ps (_mm_cmpgt_ps (vPh2, vTwoPi), vTwoPi));
-                                    wave = _mm_add_ps (_mm_mul_ps (vW1, wave), _mm_mul_ps (vW2, fastSin4 (_mm_sub_ps (vPh2, vPi))));
-                                }
-                                dOff = _mm_add_ps (dOff, _mm_mul_ps (vModS, _mm_sub_ps (vOne, wave)));
+                                if (d32) wave = _mm_mul_ps (_mm_add_ps (_mm_mul_ps (vW1, wave), _mm_mul_ps (vW2, fastSin4 (_mm_sub_ps (vPh2, vPi)))), vWG);
+                                dLo = _mm_add_pd (dLo, _mm_mul_pd (vModD, _mm_sub_pd (vOneD, _mm_cvtps_pd (wave))));
+                                dHi = _mm_add_pd (dHi, _mm_mul_pd (vModD, _mm_sub_pd (vOneD, _mm_cvtps_pd (_mm_movehl_ps (wave, wave)))));
                             }
-                            const __m128i vEx = _mm_cvttps_epi32 (dOff);
-                            const __m128 fr   = _mm_sub_ps (dOff, _mm_cvtepi32_ps (vEx));
-                            alignas (16) int ex[4]; _mm_store_si128 ((__m128i*) ex, vEx);
-                            const int p0 = (ws - (bd0 + ex[0])) & msk, p1 = (ws - (bd1 + ex[1])) & msk;
-                            const int p2 = (ws - (bd2 + ex[2])) & msk, p3 = (ws - (bd3 + ex[3])) & msk;
+                            const __m128i iLo = _mm_cvttpd_epi32 (dLo), iHi = _mm_cvttpd_epi32 (dHi);
+                            const __m128 fr = _mm_movelh_ps (_mm_cvtpd_ps (_mm_sub_pd (dLo, _mm_cvtepi32_pd (iLo))), _mm_cvtpd_ps (_mm_sub_pd (dHi, _mm_cvtepi32_pd (iHi))));
+                            alignas (16) int ex[4]; _mm_store_si128 ((__m128i*) ex, _mm_unpacklo_epi64 (iLo, iHi));
+                            const int p0 = (ws - ex[0]) & msk, p1 = (ws - ex[1]) & msk;
+                            const int p2 = (ws - ex[2]) & msk, p3 = (ws - ex[3]) & msk;
                             const __m128 sm  = _mm_setr_ps (b0[(p0 + 1) & msk], b1[(p1 + 1) & msk], b2[(p2 + 1) & msk], b3[(p3 + 1) & msk]);
                             const __m128 s0v = _mm_setr_ps (b0[p0],             b1[p1],             b2[p2],             b3[p3]);
                             const __m128 s1v = _mm_setr_ps (b0[(p0 - 1) & msk], b1[(p1 - 1) & msk], b2[(p2 - 1) & msk], b3[(p3 - 1) & msk]);
                             const __m128 s2v = _mm_setr_ps (b0[(p0 - 2) & msk], b1[(p1 - 2) & msk], b2[(p2 - 2) & msk], b3[(p3 - 2) & msk]);
                             const __m128 xm = _mm_add_ps (fr, vOne), x1 = _mm_sub_ps (fr, vOne), x2 = _mm_sub_ps (fr, vTwo);
-                            const __m128 x1x2 = _mm_mul_ps (x1, x2), xmfr = _mm_mul_ps (xm, fr);
-                            const __m128 t0 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (fr, x1x2), vSixth), sm);
-                            const __m128 t1 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xm, x1x2), vHalf), s0v);
+                            const __m128 xmfr = _mm_mul_ps (xm, fr);
+                            const __m128 t0 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (_mm_mul_ps (fr, x1), x2), vSixth), sm);
+                            const __m128 t1 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xm, x1), x2), vHalf), s0v);
                             const __m128 t2 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xmfr, x2), vHalf), s1v);
                             const __m128 t3 = _mm_mul_ps (_mm_mul_ps (_mm_mul_ps (xmfr, x1), vSixth), s2v);
                             _mm_store_ps (gblk[g][s], _mm_add_ps (_mm_sub_ps (_mm_sub_ps (t1, t0), t2), t3));
@@ -895,29 +916,27 @@ public:
                 {
                     const int g = i >> 2, lane = i & 3;
                     const float* __restrict__ b = bPtr[i];
-                    const int baseDi = (int) cur[i] - 2;
-                    const float baseFr = (float) (cur[i] - (double) baseDi);
                     float phi = ph[i], phi2 = ph2[i];
                     const float r1 = rate[i], r2 = rate2[i];
                     int ws = w;
                     for (int s = 0; s < kSub; ++s)
                     {
-                        float dOff = baseFr;
+                        phi += r1; if (phi > (float) (2 * kPi)) phi -= (float) (2 * kPi);
+                        if (d32) { phi2 += r2; if (phi2 > (float) (2 * kPi)) phi2 -= (float) (2 * kPi); }
+                        double dd = cur[i];
                         if (doMod)
                         {
-                            phi += r1; if (phi > (float) (2 * kPi)) phi -= (float) (2 * kPi);
                             float wave = fastSin (phi - (float) kPi);
-                            if (d32) { phi2 += r2; if (phi2 > (float) (2 * kPi)) phi2 -= (float) (2 * kPi); wave = (0.65f * wave + 0.35f * fastSin (phi2 - (float) kPi)) * kWaveG; }
-                            dOff += modScale * (1.0f - wave);
+                            if (d32) wave = (0.65f * wave + 0.35f * fastSin (phi2 - (float) kPi)) * kWaveG;
+                            dd += (double) modScale * (1.0 - (double) wave);
                         }
-                        const int dExtra = (int) dOff; const float fr = dOff - (float) dExtra;
-                        const int i0 = (ws - (baseDi + dExtra)) & msk;
+                        const int di = (int) dd; const float fr = (float) (dd - di);
+                        const int i0 = (ws - di) & msk;
                         float sm, s0v, s1v, s2v;
                         if (i0 >= 2 && i0 < msk) { sm = b[i0 + 1]; s0v = b[i0]; s1v = b[i0 - 1]; s2v = b[i0 - 2]; }
                         else { sm = b[(i0 + 1) & msk]; s0v = b[i0]; s1v = b[(i0 - 1) & msk]; s2v = b[(i0 - 2) & msk]; }
                         const float xm = fr + 1.0f, x1 = fr - 1.0f, x2 = fr - 2.0f;
-                        const float x1x2 = x1 * x2, xmfr = xm * fr;
-                        gblk[g][s][lane] = (-fr * x1x2 * (1.0f / 6.0f)) * sm + (xm * x1x2 * 0.5f) * s0v - (xmfr * x2 * 0.5f) * s1v + (xmfr * x1 * (1.0f / 6.0f)) * s2v;
+                        gblk[g][s][lane] = -fr * x1 * x2 * (1.0f / 6.0f) * sm + xm * x1 * x2 * 0.5f * s0v - xm * fr * x2 * 0.5f * s1v + xm * fr * x1 * (1.0f / 6.0f) * s2v;
                         ws = (ws + 1) & msk;
                     }
                     ph[i] = phi; ph2[i] = phi2;
@@ -1087,11 +1106,13 @@ public:
                     else cur[i] = target[i];
                 }
                 double d = cur[i] - (double) fbMean;
+                // (0.2.8) the phases run at depth 0 too (as up to 0.2.3: a later depth change starts from the same point)
+                ph[i] += rate[i]; if (ph[i] > (float) (2 * kPi)) ph[i] -= (float) (2 * kPi);
+                if (d32) { ph2[i] += rate2[i]; if (ph2[i] > (float) (2 * kPi)) ph2[i] -= (float) (2 * kPi); }
                 if (doMod)
                 {
-                    ph[i] += rate[i]; if (ph[i] > (float) (2 * kPi)) ph[i] -= (float) (2 * kPi);
                     float wave = fastSin (ph[i] - (float) kPi);
-                    if (d32) { ph2[i] += rate2[i]; if (ph2[i] > (float) (2 * kPi)) ph2[i] -= (float) (2 * kPi); wave = (0.65f * wave + 0.35f * fastSin (ph2[i] - (float) kPi)) * kWaveG; }
+                    if (d32) wave = (0.65f * wave + 0.35f * fastSin (ph2[i] - (float) kPi)) * kWaveG;
                     d += modScale * (1.0 - (double) wave);
                 }
                 const int di = (int) d; const float fr = (float) (d - di);
@@ -1100,8 +1121,8 @@ public:
                 // 3rd-order Lagrange: linear interpolation would be a low-pass on every pass round the loop
                 const float sm = b[(i0 + 1) & mask], s0 = b[i0], s1 = b[(i0 - 1) & mask], s2 = b[(i0 - 2) & mask];
                 const float xm = fr + 1.0f, x1 = fr - 1.0f, x2 = fr - 2.0f;
-                const float x1x2 = x1 * x2, xmfr = xm * fr;
-                y[i] = (-fr * x1x2 * (1.0f / 6.0f)) * sm + (xm * x1x2 * 0.5f) * s0 - (xmfr * x2 * 0.5f) * s1 + (xmfr * x1 * (1.0f / 6.0f)) * s2;
+                // (0.2.8) the multiplication order of 0.2.3: another grouping rounds differently, and the loop builds that up to -67 dBFS
+                y[i] = -fr * x1 * x2 * (1.0f / 6.0f) * sm + xm * x1 * x2 * 0.5f * s0 - xm * fr * x2 * 0.5f * s1 + xm * fr * x1 * (1.0f / 6.0f) * s2;
             }
             if (curDirty && ! stillMoving) curDirty = false;
             if (d4)
@@ -1697,14 +1718,23 @@ class Fdn
 public:
     static constexpr double kMaxMs = FdnCore::kMaxMs;
     static constexpr int kEngines = 4;                         // 0 FDN (rooms / halls), 1 plate, 2 spring, 3 ambient
-    void prepare (double s) { fdn.prepare (s); fdn2.prepare (s, 400.0); d2L.assign ((size_t) (0.25 * s) + 8, 0.0f); d2R.assign (d2L.size(), 0.0f); d2w = 0; plate.prepare (s); spring.prepare (s); amb.prepare (s); sr = s; spread.prepare (s); spreadH.prepare (s); for (int c = 0; c < 2; ++c) { dEq[c][0].peak (kSplitHz, 1.27, -3.0, s); dEq[c][1].peak (400.0, 0.8, 1.2, s); } for (auto& l : xLp) for (auto& b : l) { b.pass (false, kSplitHz, 0.70710678, s); b.reset(); } for (auto& l : xHp) for (auto& b : l) { b.pass (true, kSplitHz, 0.70710678, s); b.reset(); } for (auto& b : bwLp) { b.pass (false, 250.0, 0.70710678, s); b.reset(); } for (auto& b : bwHp) { b.pass (true, 250.0, 0.70710678, s); b.reset(); } }
-    void reset() { for (auto& c : dEq) for (auto& b : c) b.reset(); fdn.reset(); fdn2.reset(); std::fill (d2L.begin(), d2L.end(), 0.0f); std::fill (d2R.begin(), d2R.end(), 0.0f); plate.reset(); spring.reset(); amb.reset(); for (auto& r : ramp) r = 1; spread.reset(); spreadH.reset(); for (auto& l : xLp) for (auto& b : l) b.reset(); for (auto& l : xHp) for (auto& b : l) b.reset(); for (auto& b : bwLp) b.reset(); for (auto& b : bwHp) b.reset(); }
+    void prepare (double s) { attackPrepare (s); fdn.prepare (s); fdn2.prepare (s, 400.0); d2L.assign ((size_t) (0.25 * s) + 8, 0.0f); d2R.assign (d2L.size(), 0.0f); d2w = 0; plate.prepare (s); spring.prepare (s); amb.prepare (s); sr = s; spread.prepare (s); spreadH.prepare (s); for (int c = 0; c < 2; ++c) { dEq[c][0].peak (kSplitHz, 1.27, -3.0, s); dEq[c][1].peak (400.0, 0.8, 1.2, s); } for (auto& l : xLp) for (auto& b : l) { b.pass (false, kSplitHz, 0.70710678, s); b.reset(); } for (auto& l : xHp) for (auto& b : l) { b.pass (true, kSplitHz, 0.70710678, s); b.reset(); } for (auto& b : bwLp) { b.pass (false, 250.0, 0.70710678, s); b.reset(); } for (auto& b : bwHp) { b.pass (true, 250.0, 0.70710678, s); b.reset(); } }
+    void reset() { for (auto& b : atkBuf) std::fill (b.begin(), b.end(), 0.0f); for (auto& c : dEq) for (auto& b : c) b.reset(); fdn.reset(); fdn2.reset(); std::fill (d2L.begin(), d2L.end(), 0.0f); std::fill (d2R.begin(), d2R.end(), 0.0f); plate.reset(); spring.reset(); amb.reset(); for (auto& r : ramp) r = 1; spread.reset(); spreadH.reset(); for (auto& l : xLp) for (auto& b : l) b.reset(); for (auto& l : xHp) for (auto& b : l) b.reset(); for (auto& b : bwLp) b.reset(); for (auto& b : bwHp) b.reset(); }
     double lineLen (int i, bool second = false) const { return second ? fdn2.lineLen (i) : fdn.lineLen (i); }      // (tests)
     void setRealtime (bool r) { spread.realtime = spreadH.realtime = r; if (r) { spread.ensureConv(); spreadH.ensureConv(); } }        // (IR Fit 0.3.2) the flat build-up's designs off the audio thread
     void setGlideLimit (double l) { fdn.glideLim = l; fdn2.glideLim = l; plate.glideLim = l; amb.glideLim = l; }      // (0.2.1)
-    void rampIn() { for (auto& r : ramp) r = 0; }               // after a reset in the running signal: the input fades in
+    void rampIn() { for (auto& r : ramp) r = 0; atkCur = 0; }               // after a reset in the running signal: the input fades in
     void setup (const TailSettings& t, bool instant = false)
     {
+        if (const double r = std::clamp (t.attackRiseMs, 0.5, 25.0); r != atkRise) { atkRise = r; attackTaps (sr); }
+        {   // (0.2.9) the burst follows the tail's level: the Dense FDN's energy per unit impulse goes with RT / Size
+            // (115 x RT / Size measured, within 0.5 dB for Size <= 80 ms and RT >= 1 s), less when the loop is long against
+            // the decay (exp term, within ~1.5 dB). attack = 1 means the level heard at Size 37 ms, RT 2 s
+            auto rel = [] (double rt, double sz) { rt = std::max (0.05, rt); sz = std::max (5.0, sz); return rt / sz * std::exp (-std::pow (sz / rt / 224.0, 1.8)); };
+            const double rtMid = 0.5 * (t.rt.rt[4] + t.rt.rt[5]);
+            atkTarget = (float) std::clamp (t.attack * std::sqrt (rel (rtMid, t.sizeMs) / rel (2.0, 37.0)), 0.0, 4.0);
+        }
+        if (instant || ! configured) atkCur = atkTarget;
         fdn.setup (t, instant); plate.setup (t, instant); spring.setup (t, instant); amb.setup (t, instant);
         {   // two slopes: the second FDN, its input delay and the two levels
             if (t.dual)
@@ -1754,6 +1784,7 @@ public:
             return;
         }
         // (IR Fit 0.2.3, offline) the build-up in the usual 1024 blocks, then the FDNs over the whole buffer (per sample: the same numbers)
+        attackStage (inL0, inR0, n);
         bigL.resize ((size_t) n); bigR.resize ((size_t) n);
         for (int p = 0; p < n; p += 1024)
         {
@@ -1763,15 +1794,72 @@ public:
         }
         core (bigL.data(), bigR.data(), outL, outR, n);
         outputStage (outL, outR, n);
+        attackAdd (outL, outR, n);
     }
     void processBlock (const float* inL0, const float* inR0, float* outL, float* outR, int n)
     {
+        attackStage (inL0, inR0, n);                           // (first: the caller may process in place)
         const float *inL, *inR; inputStage (inL0, inR0, n, inL, inR);
         core (inL, inR, outL, outR, n);
         outputStage (outL, outR, n);
+        attackAdd (outL, outR, n);
     }
 private:
     std::vector<float> bigL, bigR;
+    // (core 0.2.6) attack burst: velvet taps, one per 1.25 ms slot, the first one near 0.8 ms; (0.2.7) fading in over atkRise ms
+    static constexpr int kAtkTaps = 24;
+    std::vector<float> atkBuf[2], atkOut[2]; int atkMask = 0, atkW = 0, atkD[2][kAtkTaps] {}; float atkG[2][kAtkTaps] {};
+    float atkCur = 0, atkTarget = 0; bool atkOn = false; double atkRise = 10;
+    void attackPrepare (double s)
+    {
+        int len = 1; while (len < (int) (0.035 * s) + 8) len <<= 1;
+        atkMask = len - 1; atkW = 0; atkOn = false;
+        for (int c = 0; c < 2; ++c) { atkBuf[c].assign ((size_t) len, 0.0f); atkOut[c].reserve (8192); }
+        attackTaps (s);
+    }
+    void attackTaps (double s)
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            unsigned x = c == 0 ? 0x9e3779b9u : 0x7f4a7c15u;
+            auto rnd = [&x] { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return (double) (x >> 8) / 16777216.0; };
+            double e = 0;
+            for (int k = 0; k < kAtkTaps; ++k)
+            {
+                const double ms = k == 0 ? 0.8 + 0.2 * c : 0.8 + 1.25 * (k + rnd() * 0.9);
+                const double env = ms < atkRise ? ms / atkRise : std::pow (10.0, -4.0 * (ms - atkRise) / std::max (1.0, 30.0 - atkRise) / 20.0);
+                const double g = env * (rnd() < 0.5 && k > 0 ? -1.0 : 1.0);
+                atkD[c][k] = std::max (1, (int) std::lround (ms * s / 1000.0)); atkG[c][k] = (float) g; e += g * g;
+            }
+            for (auto& g : atkG[c]) g = (float) (g / std::sqrt (e));
+        }
+    }
+    // the input history is always kept (taps that start on stale samples would click)
+    void attackStage (const float* inL, const float* inR, int n)
+    {
+        atkOn = atkCur > 0.0f || atkTarget > 0.0f;
+        if (atkOn) for (auto& v : atkOut) v.assign ((size_t) n, 0.0f);
+        const float k = (float) (1.0 - std::exp (-1.0 / (0.02 * sr)));
+        for (int i = 0; i < n; ++i)
+        {
+            atkBuf[0][(size_t) atkW] = inL[i]; atkBuf[1][(size_t) atkW] = inR[i];
+            if (atkOn)
+            {
+                atkCur += k * (atkTarget - atkCur); if (std::abs (atkTarget - atkCur) < 1e-5f) atkCur = atkTarget;
+                for (int c = 0; c < 2; ++c)
+                {
+                    float y = 0;
+                    for (int t = 0; t < kAtkTaps; ++t) y += atkG[c][t] * atkBuf[c][(size_t) ((atkW - atkD[c][t]) & atkMask)];
+                    atkOut[c][(size_t) i] = y * atkCur;
+                }
+            }
+            atkW = (atkW + 1) & atkMask;
+        }
+    }
+    void attackAdd (float* outL, float* outR, int n)
+    {
+        if (atkOn) for (int i = 0; i < n; ++i) { outL[i] += atkOut[0][(size_t) i]; outR[i] += atkOut[1][(size_t) i]; }
+    }
     void inputStage (const float* inL0, const float* inR0, int n, const float*& inL, const float*& inR)
     {
         // build-up: the input smeared first (Spread / Shape)

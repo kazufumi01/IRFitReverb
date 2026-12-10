@@ -6,3 +6,5 @@ dist/
 .backup-*/
 build_hd/
 test/build_hd/
+build_rel/
+build_rel*.log
