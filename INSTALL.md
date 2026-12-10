@@ -10,10 +10,10 @@
 
 | ファイル | 内容 |
 |---|---|
-| [`IRFitReverb-1.0.1-mac.zip`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.1-mac.zip) | Mac・手動インストール（おすすめ） |
-| [`IRFitReverb-1.0.1-mac.pkg`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.1-mac.pkg) | Mac・インストーラー（ターミナルを使いたくない人向け） |
-| [`IRFitReverb-1.0.1-win64.zip`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.1-win64.zip) | Windows・手動インストール（未検証） |
-| [`IRFitReverb-1.0.1-win64.exe`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.1-win64.exe) | Windows・インストーラー（未検証） |
+| [`IRFitReverb-1.0.5-mac.zip`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.5-mac.zip) | Mac・手動インストール（おすすめ） |
+| [`IRFitReverb-1.0.5-mac.pkg`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.5-mac.pkg) | Mac・インストーラー（ターミナルを使いたくない人向け） |
+| [`IRFitReverb-1.0.5-win64.zip`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.5-win64.zip) | Windows・手動インストール（未検証） |
+| [`IRFitReverb-1.0.5-win64.exe`](https://github.com/kazufumi01/IRFitReverb/releases/latest/download/IRFitReverb-1.0.5-win64.exe) | Windows・インストーラー（未検証） |
 
 ---
 
