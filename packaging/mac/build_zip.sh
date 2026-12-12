@@ -6,7 +6,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 
-VERSION="${1:-1.0.5}"
+VERSION="${1:-1.0.6}"
 ART="${2:-build/IRFitReverb_artefacts/Release}"
 NAME="IR Fit Reverb"
 DIR="build/zip/IRFitReverb-${VERSION}-mac"
